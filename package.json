@@ -18,10 +18,10 @@
     },
     "files": [
       "**/*",
-      "!node_modules/*",
-      "node_modules/nodemailer/**/*",
-      "node_modules/express/**/*",
+      "!dist/**/*",
       "main.js",
+      "whatsapp.js",
+      "screen.js",
       "preload.js",
       "index.html",
       "renderer.js",
@@ -48,8 +48,10 @@
     }
   },
   "dependencies": {
+    "baileys": "^7.0.1",
     "electron-updater": "^6.8.11",
-    "nodemailer": "^6.9.14"
+    "nodemailer": "^6.9.14",
+    "qrcode": "^1.5.4"
   },
   "devDependencies": {
     "electron": "^45.3.1",

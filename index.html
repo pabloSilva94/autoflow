@@ -2,7 +2,7 @@
 <html lang="pt-BR">
 <head>
   <meta charset="UTF-8">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self'; script-src 'self'">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self'; script-src 'self'; img-src 'self' data:">
   <title>AutoFlow</title>
   <link rel="stylesheet" href="style.css">
 </head>
@@ -12,6 +12,7 @@
     <div class="nav-tabs">
       <button id="tabFlows" class="tab-btn active">Fluxos</button>
       <button id="tabLogs" class="tab-btn">Logs</button>
+      <button id="tabWa" class="tab-btn">WhatsApp</button>
     </div>
     <ul id="list"></ul>
     <div class="row gap-sm">
@@ -36,6 +37,8 @@
           <select id="flowFolder" class="folder-select" title="Pasta do fluxo"></select>
           <label class="switch"><input type="checkbox" id="enabled"> Ativo</label>
           <button id="btnRun">▶ Executar agora</button>
+          <button id="btnRunPause" disabled title="Pausar / retomar a execução (F10)">⏸ Pausar</button>
+          <button id="btnRunStop" class="danger" disabled title="Finalizar a execução (F12)">⏹ Parar</button>
           <button id="btnDel" class="danger">Excluir</button>
         </div>
 
@@ -76,6 +79,64 @@
           </div>
         </div>
       </section>
+    </div>
+
+    <!-- Aba do WhatsApp -->
+    <div id="viewWa" class="view-section" hidden>
+      <div class="card">
+        <div class="row between">
+          <h3>WhatsApp</h3>
+          <span id="waStatus" class="wa-status">Desconectado</span>
+        </div>
+        <div class="wa-connect">
+          <div id="waQrBox" class="wa-qr" hidden>
+            <img id="waQr" alt="QR code do WhatsApp">
+          </div>
+          <div class="wa-steps">
+            <p id="waHint">Conecte o AutoFlow ao WhatsApp para executar seus fluxos por mensagem.</p>
+            <ol id="waHowTo" hidden>
+              <li>Abra o WhatsApp no celular</li>
+              <li>Toque em <b>⋮ → Dispositivos conectados → Conectar dispositivo</b></li>
+              <li>Aponte a câmera para o QR code ao lado</li>
+            </ol>
+            <div class="row gap-sm">
+              <button id="waConnect" class="primary">Conectar</button>
+              <button id="waOff" hidden>Desligar</button>
+              <button id="waLogout" class="danger" hidden>Desconectar aparelho</button>
+            </div>
+          </div>
+        </div>
+        <small class="wa-warn">⚠ Conexão não oficial: use de preferência um número secundário só para o robô.</small>
+      </div>
+
+      <div class="card">
+        <h3>Quem pode dar comandos</h3>
+        <label class="switch"><input type="checkbox" id="waSelf"> Aceitar os comandos que eu mando na conversa comigo mesmo (do número conectado)</label>
+        <div class="field-group">
+          <label for="waAllowed">Números autorizados (um por linha, com DDI e DDD; ex.: 5511999998888)</label>
+          <textarea id="waAllowed" rows="4" placeholder="5511999998888"></textarea>
+        </div>
+        <div class="row end"><button id="waSave" class="primary">Salvar</button></div>
+        <small>Mensagens de qualquer outro número são ignoradas. Grupos são sempre ignorados.</small>
+      </div>
+
+      <div class="card">
+        <h3>Mensagens na tela</h3>
+        <label class="switch"><input type="checkbox" id="waWatch"> Se aparecer uma mensagem na tela durante um fluxo, pausar e me mandar o print com os botões</label>
+        <small>Você responde <b>/clicar 1</b> (ou o nome do botão) e o robô clica e continua o fluxo. <b>/ignorar</b> continua sem clicar.</small>
+      </div>
+
+      <div class="card">
+        <h3>Comandos</h3>
+        <pre class="wa-help">/comandos          lista os seus fluxos, numerados
+/run-comando:1     executa o fluxo 1 e avisa quando terminar
+/status            mostra o que está rodando
+/pausar  /retomar  /parar     (ou com número: /parar 1)
+/print             manda um print da tela
+/tela              procura mensagens abertas e manda o print com os botões
+/clicar 1          clica no botão 1 da mensagem (ou /clicar Sim)
+/ignorar           continua o fluxo pausado sem clicar</pre>
+      </div>
     </div>
 
     <!-- Aba de Logs -->

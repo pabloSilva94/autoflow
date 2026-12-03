@@ -14,6 +14,7 @@ const fs = require("fs");
 const { exec, spawn } = require("child_process");
 const nodemailer = require("nodemailer");
 const { pathToFileURL } = require("url");
+const { createWhatsApp } = require("./whatsapp");
 
 const DATA = () => path.join(app.getPath("userData"), "flows.json");
 const FOLDERS = () => path.join(app.getPath("userData"), "folders.json");
@@ -22,7 +23,9 @@ let flows = [];
 let folders = [];
 const nextRun = new Map();
 const running = new Set();
+const controls = new Map(); // id do fluxo -> { paused, stopped, child, wake }
 let statusOverlay = null;
+let wa = null;
 
 const load = () => {
   try {
@@ -190,6 +193,29 @@ async function webUpload(p) {
 }
 
 class StopFlow extends Error {}
+class CancelFlow extends Error {}
+
+// Segura o fluxo enquanto estiver pausado; lança CancelFlow se foi finalizado.
+async function checkpoint(ctl) {
+  if (!ctl) return;
+  while (ctl.paused && !ctl.stopped) {
+    await new Promise((r) => { ctl.wake = r; setTimeout(r, 250); });
+  }
+  if (ctl.stopped) throw new CancelFlow();
+}
+
+// Espera em pedaços: a contagem congela na pausa e corta na hora ao finalizar.
+async function waitFor(ms, ctl) {
+  if (!ctl) return sleep(ms);
+  let left = ms;
+  while (left > 0) {
+    await checkpoint(ctl);
+    const chunk = Math.min(left, 100);
+    await new Promise((r) => { ctl.wake = r; setTimeout(r, chunk); });
+    if (!ctl.paused) left -= chunk;
+  }
+  await checkpoint(ctl);
+}
 
 async function executeSingleStep(type, p, ctx) {
   switch (type) {
@@ -204,13 +230,16 @@ async function executeSingleStep(type, p, ctx) {
     }
     case "command":
       return await new Promise((resolve, reject) => {
-        exec(p.cmd, { windowsHide: true, timeout: (parseInt(p.timeout) || 300) * 1000, encoding: "utf8" }, (err, stdout, stderr) => {
+        const child = exec(p.cmd, { windowsHide: true, timeout: (parseInt(p.timeout) || 300) * 1000, encoding: "utf8" }, (err, stdout, stderr) => {
           const out = ((stdout || "") + (stderr || "")).trim();
+          if (ctx.ctl) ctx.ctl.child = null;
+          if (ctx.ctl && ctx.ctl.stopped) return reject(new CancelFlow());
           err ? reject(new Error(out || err.message)) : resolve(out);
         });
+        if (ctx.ctl) ctx.ctl.child = child;
       });
     case "delay":
-      await new Promise((r) => setTimeout(r, parseFloat(p.seconds) * 1000));
+      await waitFor((parseFloat(p.seconds) || 0) * 1000, ctx.ctl);
       return ctx.last;
     case "write_file": {
       let targetPath = p.path;
@@ -301,7 +330,7 @@ async function executeSingleStep(type, p, ctx) {
       await pressKeys(p.keys);
       return ctx.last;
     case "mouse_pos": {
-      await sleep((parseFloat(p.seconds) || 5) * 1000);
+      await waitFor((parseFloat(p.seconds) || 5) * 1000, ctx.ctl);
       return await ps(MOUSE_TYPE + '$c=[System.Windows.Forms.Cursor]::Position; "$($c.X),$($c.Y)"');
     }
     default:
@@ -317,26 +346,35 @@ async function runStep(step, ctx) {
   let lastResult = ctx.last;
 
   for (let i = 0; i < repeatCount; i++) {
-    if (i > 0) await sleep(100);
+    if (i > 0) await waitFor(100, ctx.ctl);
+    await checkpoint(ctx.ctl);
     lastResult = await executeSingleStep(step.type, p, ctx);
     ctx.last = lastResult;
   }
 
   if (waitMs > 0) {
     log(`   ⏱ aguardando ${waitMs / 1000}s...`);
-    await sleep(waitMs);
+    await waitFor(waitMs, ctx.ctl);
   }
   return lastResult;
 }
 
 // ---- Indicador verde flutuante de execução ----
-function showStatusOverlay(text = "Executando...") {
-  if (statusOverlay && !statusOverlay.isDestroyed()) return;
-  const html = `<body style="margin:0;font:600 14px Segoe UI;background:#2e7d32;color:#fff;display:flex;align-items:center;justify-content:center;height:100vh;border-radius:6px;box-shadow:0 4px 12px rgba(0,0,0,0.3)">● ${text}</body>`;
+function showStatusOverlay(text = "Executando...", paused = false) {
+  const bg = paused ? "#f9a825" : "#2e7d32";
+  const fg = paused ? "#1a1a1a" : "#fff";
+  const icon = paused ? "⏸" : "●";
+  const keys = paused ? "F10 retoma · F12 finaliza" : "F10 pausa · F12 finaliza";
+  const safe = String(text).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
+  const html = `<body style="margin:0;font:600 13px Segoe UI;background:${bg};color:${fg};display:flex;flex-direction:column;align-items:center;justify-content:center;height:100vh;border-radius:6px;box-shadow:0 4px 12px rgba(0,0,0,0.3);white-space:nowrap;overflow:hidden">${icon} ${safe}<small style="font-weight:400;opacity:.85">${keys}</small></body>`;
+  if (statusOverlay && !statusOverlay.isDestroyed()) {
+    statusOverlay.loadURL("data:text/html;charset=utf-8," + encodeURIComponent(html));
+    return;
+  }
   const wa = screen.getPrimaryDisplay().workArea;
   statusOverlay = new BrowserWindow({
-    width: 280, height: 40,
-    x: wa.x + wa.width - 300, y: wa.y + 12,
+    width: 300, height: 52,
+    x: wa.x + wa.width - 320, y: wa.y + 12,
     frame: false, alwaysOnTop: true, focusable: false,
     skipTaskbar: true, resizable: false, show: false, transparent: true
   });
@@ -355,34 +393,108 @@ function hideStatusOverlay() {
 async function runFlow(flow) {
   if (running.has(flow.id)) {
     log(`'${flow.name}' já está em execução, ignorado`);
-    return;
+    return { status: "busy" };
   }
   running.add(flow.id);
+  const ctl = { paused: false, stopped: false, child: null, wake: null, name: flow.name, step: 0 };
+  controls.set(flow.id, ctl);
+  if (wa) wa.runningChanged(controls.size);
+  registerRunKeys();
+  sendRunState(flow.id);
   log(`▶ Iniciando '${flow.name}'`);
-  showStatusOverlay(`Executando: ${flow.name}`);
-  const ctx = { last: "" };
+  refreshStatusOverlay();
+  const ctx = { last: "", ctl };
   try {
     for (let i = 0; i < flow.steps.length; i++) {
       const st = flow.steps[i];
       const label = LABELS[st.type] || st.type;
       try {
+        await checkpoint(ctl);
+        ctl.step = i;
+        sendRunState(flow.id);
         ctx.last = await runStep(st, ctx);
         log(`   ${i + 1}. ${label} OK  ${String(ctx.last).replace(/\s+/g, " ").slice(0, 80)}`);
       } catch (e) {
+        if (e instanceof CancelFlow) {
+          log(`⏹ '${flow.name}' finalizado pelo usuário no passo ${i + 1}`);
+          return { status: "stopped", step: i + 1 };
+        }
         if (e instanceof StopFlow) {
           log(`   ${i + 1}. ${label}: condição não atendida, fluxo encerrado`);
-          return;
+          return { status: "condition", step: i + 1 };
         }
         log(`   ${i + 1}. ${label} ERRO: ${e.message}`);
         log(`■ '${flow.name}' interrompido`);
-        return;
+        return { status: "error", step: i + 1, message: e.message };
       }
     }
     log(`✔ '${flow.name}' concluído`);
+    return { status: "done", last: ctx.last };
   } finally {
     running.delete(flow.id);
-    hideStatusOverlay();
+    controls.delete(flow.id);
+    sendRunState(flow.id);
+    if (!controls.size) unregisterRunKeys();
+    if (wa) wa.runningChanged(controls.size);
+    refreshStatusOverlay();
   }
+}
+
+// ---- Pausar / retomar / finalizar a execução ----
+function sendRunState(id) {
+  const ctl = controls.get(id);
+  const state = !ctl ? "idle" : ctl.paused ? "paused" : "running";
+  if (win && !win.isDestroyed()) win.webContents.send("run:state", { id, state, step: ctl ? ctl.step : -1 });
+}
+
+function refreshStatusOverlay() {
+  const list = [...controls.values()];
+  if (!list.length) return hideStatusOverlay();
+  const allPaused = list.every((c) => c.paused);
+  const what = list.length === 1 ? list[0].name : `${list.length} fluxos`;
+  showStatusOverlay(`${allPaused ? "Pausado" : "Executando"}: ${what}`, allPaused);
+}
+
+function pauseRun(id, pause) {
+  const ctl = controls.get(id);
+  if (!ctl || ctl.stopped || ctl.paused === pause) return;
+  ctl.paused = pause;
+  log(pause ? `⏸ '${ctl.name}' pausado (passo ${ctl.step + 1})` : `▶ '${ctl.name}' retomado`);
+  if (!pause && ctl.wake) ctl.wake();
+  sendRunState(id);
+  refreshStatusOverlay();
+}
+
+function stopRun(id) {
+  const ctl = controls.get(id);
+  if (!ctl || ctl.stopped) return;
+  ctl.stopped = true;
+  ctl.paused = false;
+  log(`⏹ Finalizando '${ctl.name}'...`);
+  if (ctl.child) {
+    try { exec(`taskkill /pid ${ctl.child.pid} /T /F`, { windowsHide: true }); } catch {}
+  }
+  if (ctl.wake) ctl.wake();
+}
+
+// Atalhos globais (funcionam com a janela minimizada), só enquanto algo executa.
+// F10: pausa tudo / retoma tudo. F12: finaliza tudo.
+let runKeys = false;
+function registerRunKeys() {
+  if (runKeys) return;
+  runKeys = true;
+  globalShortcut.register("F10", () => {
+    const ids = [...controls.keys()];
+    const anyRunning = ids.some((id) => !controls.get(id).paused);
+    ids.forEach((id) => pauseRun(id, anyRunning));
+  });
+  globalShortcut.register("F12", () => [...controls.keys()].forEach(stopRun));
+}
+function unregisterRunKeys() {
+  if (!runKeys) return;
+  runKeys = false;
+  globalShortcut.unregister("F10");
+  globalShortcut.unregister("F12");
 }
 
 function computeNext(flow, after) {
@@ -620,10 +732,21 @@ if (!app.requestSingleInstanceLock()) {
     Menu.setApplicationMenu(null);
     load();
     createWindow();
+    wa = createWhatsApp({
+      userData: app.getPath("userData"),
+      log,
+      send: (ch, data) => { if (win && !win.isDestroyed()) win.webContents.send(ch, data); },
+      getFlows: () => flows,
+      runFlow,
+      pauseRun,
+      stopRun,
+      getRunning: () => [...controls.entries()].map(([id, c]) => ({ id, paused: c.paused, step: c.step })),
+    });
     setInterval(tick, 1000);
     win.webContents.once("did-finish-load", () => {
       log("AutoFlow iniciado. Mantenha o programa aberto para os agendamentos rodarem.");
       setupAutoUpdater();
+      wa.autoStart();
     });
   });
   app.on("window-all-closed", () => app.quit());
@@ -637,7 +760,14 @@ ipcMain.handle("folders:save", (_, f) => {
   fs.mkdirSync(path.dirname(FOLDERS()), { recursive: true });
   fs.writeFileSync(FOLDERS(), JSON.stringify(folders, null, 2));
 });
-ipcMain.handle("flow:run", (_, id) => { const f = flows.find((x) => x.id === id); if (f) runFlow(f); });
+ipcMain.handle("flow:run", (_, id) => { const f = flows.find((x) => x.id === id); return f ? runFlow(f) : null; });
+ipcMain.handle("wa:get", () => wa.getState());
+ipcMain.handle("wa:connect", () => wa.connect());
+ipcMain.handle("wa:disconnect", (_, logout) => wa.disconnect(!!logout));
+ipcMain.handle("wa:config", (_, c) => wa.saveConfig(c || {}));
+ipcMain.handle("flow:pause", (_, id, pause) => pauseRun(id, !!pause));
+ipcMain.handle("flow:stop", (_, id) => stopRun(id));
+ipcMain.handle("flow:states", () => [...controls.entries()].map(([id, c]) => ({ id, state: c.paused ? "paused" : "running", step: c.step })));
 ipcMain.handle("flow:export", async (_, flow) => {
   const { filePath } = await dialog.showSaveDialog({
     title: "Exportar Fluxo", defaultPath: `${(flow.name || "fluxo").replace(/[^a-z0-9]/gi, "_").toLowerCase()}.json`,

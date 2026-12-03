@@ -131,23 +131,20 @@ let simState = {
   timer: null
 };
 
+const runStates = new Map(); // id do fluxo -> { state: 'running' | 'paused', step }
+
 const persist = () => window.api.saveFlows(flows);
 const persistFolders = () => window.api.saveFolders(folders);
 const flow = () => (cur !== null ? flows[cur] : null);
 
-$('tabFlows').onclick = () => {
-  $('tabFlows').classList.add('active');
-  $('tabLogs').classList.remove('active');
-  $('viewFlows').hidden = false;
-  $('viewLogs').hidden = true;
-};
-
-$('tabLogs').onclick = () => {
-  $('tabLogs').classList.add('active');
-  $('tabFlows').classList.remove('active');
-  $('viewLogs').hidden = false;
-  $('viewFlows').hidden = true;
-};
+const TABS = { tabFlows: 'viewFlows', tabLogs: 'viewLogs', tabWa: 'viewWa' };
+function showTab(tab) {
+  for (const [t, v] of Object.entries(TABS)) {
+    $(t).classList.toggle('active', t === tab);
+    $(v).hidden = t !== tab;
+  }
+}
+for (const t of Object.keys(TABS)) $(t).onclick = () => showTab(t);
 
 $('btnClearLog').onclick = () => { $('log').textContent = ''; };
 
@@ -271,7 +268,9 @@ const folderById = (id) => folders.find((x) => x.id === id) || null;
 
 function flowLi(f, i, inFolder) {
   return `<li class="${inFolder ? 'in-folder ' : ''}${i === cur ? 'sel' : ''}" data-i="${i}" data-drop="${inFolder ? f.folderId : ''}" draggable="true">` +
-    `<span class="dot ${f.enabled ? 'on' : ''}"></span><span class="li-name">${esc(f.name)}</span></li>`;
+    `<span class="dot ${f.enabled ? 'on' : ''}"></span><span class="li-name">${esc(f.name)}</span>` +
+    (runStates.has(f.id) ? `<span class="run-badge" title="${runStates.get(f.id).state === 'paused' ? 'Pausado' : 'Executando'}">${runStates.get(f.id).state === 'paused' ? '⏸' : '▶'}</span>` : '') +
+    `</li>`;
 }
 
 function renderList() {
@@ -415,6 +414,18 @@ function renderEditor() {
   $('trigValue').value = f.trigger.value;
   updateTriggerUI();
   renderSteps();
+  updateRunButtons();
+}
+
+// Botões da execução real (o "Executar agora"), para o fluxo selecionado.
+function updateRunButtons() {
+  const f = flow();
+  const st = f ? runStates.get(f.id) : null;
+  $('btnRun').disabled = !!st;
+  $('btnRun').textContent = !st ? '▶ Executar agora' : st.state === 'paused' ? '⏸ Pausado' : '● Executando...';
+  $('btnRunPause').disabled = !st;
+  $('btnRunPause').textContent = st && st.state === 'paused' ? '▶ Retomar' : '⏸ Pausar';
+  $('btnRunStop').disabled = !st;
 }
 
 function updateTriggerUI() {
@@ -625,6 +636,17 @@ $('btnDel').onclick = () => {
   if (f && confirm(`Excluir o fluxo "${f.name}"?`)) { stopSimulation(); flows.splice(cur, 1); cur = null; persist(); renderAll(); }
 };
 $('btnRun').onclick = () => { const f = flow(); if (f) window.api.runFlow(f.id); };
+$('btnRunPause').onclick = () => {
+  const f = flow();
+  const st = f && runStates.get(f.id);
+  if (st) window.api.pauseFlow(f.id, st.state !== 'paused');
+};
+$('btnRunStop').onclick = () => { const f = flow(); if (f && runStates.has(f.id)) window.api.stopFlow(f.id); };
+window.api.onRunState(({ id, state, step }) => {
+  if (state === 'idle') runStates.delete(id); else runStates.set(id, { state, step });
+  updateRunButtons();
+  renderList();
+});
 
 $('name').oninput = () => { flow().name = $('name').value || 'Sem nome'; persist(); renderList(); };
 $('enabled').onchange = () => { flow().enabled = $('enabled').checked; persist(); renderList(); };
@@ -855,6 +877,60 @@ window.api.onRecDone((steps) => {
   }
 });
 
+// ---------- WhatsApp ----------
+const WA_LABEL = {
+  off: 'Desconectado',
+  connecting: 'Conectando...',
+  qr: 'Aguardando leitura do QR code',
+  connected: 'Conectado',
+};
+let waFormLoaded = false;
+function renderWa(s) {
+  if (!s) return;
+  $('waStatus').textContent = WA_LABEL[s.status] + (s.status === 'connected' && s.me ? ` (+${s.me})` : '');
+  $('waStatus').dataset.status = s.status;
+  $('tabWa').classList.toggle('wa-on', s.status === 'connected');
+  $('waQrBox').hidden = s.status !== 'qr' || !s.qr;
+  if (s.qr) $('waQr').src = s.qr;
+  $('waHowTo').hidden = s.status !== 'qr';
+  $('waHint').textContent = s.status === 'connected'
+    ? 'Pronto! Mande /comandos para ver a lista dos seus fluxos.'
+    : s.status === 'qr' ? 'Escaneie o QR code com o WhatsApp do número que vai ser o robô.'
+    : s.status === 'connecting' ? 'Conectando ao WhatsApp...'
+    : 'Conecte o AutoFlow ao WhatsApp para executar seus fluxos por mensagem.';
+  $('waConnect').hidden = s.status !== 'off';
+  $('waOff').hidden = s.status === 'off';
+  $('waLogout').hidden = s.status !== 'connected';
+  if (!waFormLoaded) {
+    waFormLoaded = true;
+    $('waSelf').checked = s.config.allowSelf;
+    $('waWatch').checked = s.config.watchDialogs !== false;
+    $('waAllowed').value = s.config.allowed.join('\n');
+  }
+}
+$('waConnect').onclick = async () => renderWa(await window.api.waConnect());
+$('waOff').onclick = async () => renderWa(await window.api.waDisconnect(false));
+$('waLogout').onclick = async () => {
+  if (confirm('Desconectar este aparelho do WhatsApp? Para usar de novo será preciso escanear o QR code.')) {
+    renderWa(await window.api.waDisconnect(true));
+  }
+};
+$('waSave').onclick = async () => {
+  const s = await window.api.waGet();
+  const allowed = $('waAllowed').value.split(/[\n,;]+/).map((x) => x.replace(/\D/g, '')).filter(Boolean);
+  const bad = allowed.filter((n) => n.length < 10);
+  if (bad.length) { alert('Confira estes números (use DDI + DDD + número, ex.: 5511999998888):\n' + bad.join('\n')); return; }
+  const r = await window.api.waConfig({ ...s.config, allowSelf: $('waSelf').checked, allowed });
+  $('waAllowed').value = r.config.allowed.join('\n');
+  renderWa(r);
+  alert('Salvo!');
+};
+$('waWatch').onchange = async () => {
+  const s = await window.api.waGet();
+  renderWa(await window.api.waConfig({ ...s.config, watchDialogs: $('waWatch').checked }));
+};
+window.api.onWaState(renderWa);
+
 window.api.onLog((msg) => {
   const el = $('log');
   el.textContent += msg + '\n';
@@ -869,6 +945,8 @@ $('autostart').onchange = () => window.api.setAutostart($('autostart').checked);
   flows = await window.api.getFlows();
   folders = (await window.api.getFolders()) || [];
   $('autostart').checked = await window.api.getAutostart();
+  for (const s of (await window.api.getRunStates()) || []) runStates.set(s.id, s);
+  renderWa(await window.api.waGet());
   if (flows.length) { cur = 0; ensureStepCoords(flows[cur]); if (folderById(flows[cur].folderId)) selFolder = flows[cur].folderId; }
   renderAll();
 })();
