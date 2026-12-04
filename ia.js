@@ -25,14 +25,14 @@ const MODELS = [
   },
 ];
 
-const ACOES = ["rodar", "listar", "status", "pausar", "retomar", "parar", "print", "tela", "clicar", "ignorar", "conversa", "nao_entendi"];
+const ACOES = ["rodar", "listar", "status", "pausar", "retomar", "parar", "print", "tela", "clicar", "ignorar", "enviar_pdf", "conversa", "nao_entendi"];
 
 const STEP_NAMES = {
   http: "requisição HTTP", command: "comando", delay: "esperar", write_file: "escrever arquivo",
   open: "abrir", message: "mostrar mensagem", email: "enviar e-mail", set_var: "variável",
   if_contains: "condição", web_upload: "enviar arquivo na página", http_upload: "upload HTTP",
   mouse_click: "clicar", type_text: "digitar", press_keys: "teclas", mouse_pos: "posição do mouse",
-  mouse_scroll: "rolar",
+  mouse_scroll: "rolar", whatsapp_file: "enviar arquivo no WhatsApp",
 };
 // Só estes campos entram na descrição para a IA (nunca senhas).
 const KEY_PARAM = { open: "target", type_text: "text", message: "text", http: "url", command: "command", write_file: "path", email: "to", set_var: "name", press_keys: "keys" };
@@ -76,29 +76,32 @@ Ações possíveis no campo "acao":
 - "rodar": executar um fluxo. Em "fluxo", escreva o NOME EXATO do fluxo da lista que combina com o pedido.
 - "listar": o usuário quer saber quais fluxos/comandos existem ou o que o robô sabe fazer.
 - "status": quer saber o que está rodando agora.
-- "pausar", "retomar", "parar": controlar um fluxo em execução ("fluxo" = nome do fluxo, ou "nenhum" para todos).
+- "pausar", "retomar", "parar": controlar um fluxo em execução ("fluxo" = nome do fluxo, ou "nenhum" para todos). Ex.: "para tudo", "pare", "cancela" = "parar"; "pausa" = "pausar"; "continua" = "retomar".
 - "print": quer ver a tela do computador.
 - "tela": quer saber se tem alguma mensagem/janela aberta na tela.
 - "clicar": clicar em um botão da mensagem que está na tela. Coloque o nome do botão em "botao".
 - "ignorar": ignorar a mensagem que está na tela e continuar.
+- "enviar_pdf": o usuário quer receber um arquivo PDF/documento já salvo no computador. Em "arquivo", escreva as palavras que identificam o arquivo (ex.: "nota João"), ou "" se ele não disse qual.
 - "conversa": cumprimento ou pergunta geral. Escreva uma resposta curta em "resposta".
 - "nao_entendi": o pedido não combina com nenhum fluxo da lista nem com as ações acima. Nunca escolha um fluxo que não tem a ver com o pedido.
 ${extra || ""}
 Use "fluxo": "nenhum" quando não for sobre um fluxo específico.
 Exemplos (com outros fluxos):
-"roda o 2" → {"acao":"rodar","fluxo":"<nome do fluxo 2>","botao":"","resposta":""}
-"o que você sabe fazer?" → {"acao":"listar","fluxo":"nenhum","botao":"","resposta":""}
-"oi, tudo bem?" → {"acao":"conversa","fluxo":"nenhum","botao":"","resposta":"Oi! Tudo certo por aqui. Quer que eu rode algum fluxo?"}
-"compra um carro pra mim" → {"acao":"nao_entendi","fluxo":"nenhum","botao":"","resposta":""}
-"para tudo" → {"acao":"parar","fluxo":"nenhum","botao":"","resposta":""}`;
+"roda o 2" → {"acao":"rodar","fluxo":"<nome do fluxo 2>","arquivo":"","botao":"","resposta":""}
+"o que você sabe fazer?" → {"acao":"listar","fluxo":"nenhum","arquivo":"","botao":"","resposta":""}
+"oi, tudo bem?" → {"acao":"conversa","fluxo":"nenhum","arquivo":"","botao":"","resposta":"Oi! Tudo certo por aqui. Quer que eu rode algum fluxo?"}
+"me manda o pdf do contrato da Ana" → {"acao":"enviar_pdf","fluxo":"nenhum","arquivo":"contrato Ana","botao":"","resposta":""}
+"compra um carro pra mim" → {"acao":"nao_entendi","fluxo":"nenhum","arquivo":"","botao":"","resposta":""}
+"para tudo" → {"acao":"parar","fluxo":"nenhum","arquivo":"","botao":"","resposta":""}`;
 
 const schemaFor = (flows) => ({
   type: "object",
   properties: {
     acao: { enum: ACOES },
     fluxo: { enum: [...new Set([...flows.map((f) => f.name), "nenhum"])] },
+    arquivo: { type: "string", maxLength: 80 },
     botao: { type: "string", maxLength: 60 },
-    resposta: { type: "string", maxLength: 400 },
+    resposta: { type: "string", maxLength: 200 },
   },
 });
 
@@ -113,6 +116,13 @@ function looksRelated(text, flow, n) {
   const t = norm(text);
   if (new RegExp(`(^|\\D)${n}(\\D|$)`).test(t)) return true;
   const words = norm(flow.name + " " + describeFlow(flow, n)).match(/[a-z0-9]{4,}/g) || [];
+  return words.some((w) => t.includes(w.slice(0, Math.max(4, w.length - 2))));
+}
+// Só pelo nome do fluxo, sem verbos genéricos ("enviar", "abrir"...).
+const GENERIC = new Set(["enviar", "envia", "mandar", "abrir", "rodar", "executar", "fazer", "emitir", "fluxo", "pasta", "arquivo", "mail", "email"]);
+function nameRelated(text, flow) {
+  const t = norm(text);
+  const words = (norm(flow.name).match(/[a-z0-9]{4,}/g) || []).filter((w) => !GENERIC.has(w));
   return words.some((w) => t.includes(w.slice(0, Math.max(4, w.length - 2))));
 }
 
@@ -301,6 +311,11 @@ function createIA(deps) {
       const n = parseInt(num[1], 10);
       if (n >= 1 && n <= flows.length) { idx = n - 1; if (r.acao === "nao_entendi") r.acao = "rodar"; }
     }
+    // "manda o relatório pro fulano": se não falou em pdf/arquivo e bate com o nome de um fluxo, é o fluxo.
+    if (r.acao === "enviar_pdf" && !/(pdf|arquivo|documento)/.test(norm(text))) {
+      const rel = flows.findIndex((f) => nameRelated(text, f));
+      if (rel >= 0) { r.acao = "rodar"; idx = rel; }
+    }
     r.fluxo = idx + 1;
     r.valores = {};
     if (r.acao === "rodar" && idx >= 0) {
@@ -325,6 +340,7 @@ function createIA(deps) {
       valores: {},
       faltando: [],
       botao: String(r.botao || "").trim(),
+      arquivo: String(r.arquivo || "").trim(),
       resposta: String(r.resposta || "").trim(),
       certeza: r.certeza === "baixa" ? "baixa" : "alta",
       ms,

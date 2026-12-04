@@ -14,6 +14,7 @@ contextBridge.exposeInMainWorld('api', {
   waConnect: () => ipcRenderer.invoke('wa:connect'),
   waDisconnect: (logout) => ipcRenderer.invoke('wa:disconnect', logout),
   waConfig: (c) => ipcRenderer.invoke('wa:config', c),
+  waPickFolder: () => ipcRenderer.invoke('wa:pickFolder'),
   onWaState: (cb) => ipcRenderer.on('wa:state', (_, s) => cb(s)),
   iaGet: () => ipcRenderer.invoke('ia:get'),
   iaConfig: (c) => ipcRenderer.invoke('ia:config', c),

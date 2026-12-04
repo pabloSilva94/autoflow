@@ -23,6 +23,7 @@
       "whatsapp.js",
       "screen.js",
       "ia.js",
+      "files.js",
       "preload.js",
       "index.html",
       "renderer.js",

@@ -9,6 +9,7 @@ const path = require("path");
 const fs = require("fs");
 const QRCode = require("qrcode");
 const screen = require("./screen");
+const files = require("./files");
 
 // Logger mudo exigido pelo Baileys (o que importa vai para o log do AutoFlow).
 const silent = {
@@ -24,7 +25,7 @@ function createWhatsApp(deps) {
   const CONFIG = path.join(deps.userData, "whatsapp.json");
   const AUTH = path.join(deps.userData, "whatsapp-auth");
 
-  let config = { enabled: false, allowSelf: true, allowed: [], watchDialogs: true, lastJid: null };
+  let config = { enabled: false, allowSelf: true, allowed: [], watchDialogs: true, fileFolders: [], lastJid: null };
   try { config = { ...config, ...JSON.parse(fs.readFileSync(CONFIG, "utf8")) }; } catch {}
 
   let sock = null;
@@ -39,6 +40,7 @@ function createWhatsApp(deps) {
   const sentByUs = new Set();
   let watcher = null;  // vigia de mensagens na tela (só enquanto um fluxo roda)
   let pending = null;  // { dialog, resume: [ids de fluxos pausados por causa dela] }
+  let filePick = null; // PDFs oferecidos para escolher: { chat, list, at }
   let talk = null;     // conversa com a IA: { chat, flowId, valores, faltando, step: "valor"|"confirmar", at }
 
   const pushState = () => deps.send("wa:state", getState());
@@ -56,6 +58,7 @@ function createWhatsApp(deps) {
       allowSelf: next.allowSelf !== false,
       allowed: (next.allowed || []).map(digits).filter((n) => n.length >= 8),
       watchDialogs: next.watchDialogs !== false,
+      fileFolders: [...new Set((next.fileFolders || config.fileFolders || []).map((f) => String(f).trim()).filter(Boolean))],
       lastJid: next.lastJid || config.lastJid || null,
     };
     if (!config.watchDialogs) stopWatcher();
@@ -209,15 +212,20 @@ function createWhatsApp(deps) {
       }
       deps.log(`📱 WhatsApp (${who}): ${text}`);
       if (config.lastJid !== jid) saveConfig({ ...config, lastJid: jid });
-      const reply = (t, image) => send(current, jid, t, image);
+      const reply = (t, media) => send(current, jid, t, media);
+      reply.chat = jid;
       if (isCmd) await handleCommand(text, reply);
       else await handleNatural(text, reply, jid);
     }
   }
 
-  async function send(current, jid, text, image) {
+  // media: Buffer = imagem; { document, fileName, mimetype } = arquivo.
+  async function send(current, jid, text, media) {
     try {
-      const r = await current.sendMessage(jid, image ? { image, caption: text } : { text });
+      const content = !media ? { text }
+        : Buffer.isBuffer(media) ? { image: media, caption: text }
+        : { ...media, caption: text };
+      const r = await current.sendMessage(jid, content);
       if (r && r.key && r.key.id) sentByUs.add(r.key.id);
       if (sentByUs.size > 2000) sentByUs.clear();
       return true;
@@ -329,6 +337,8 @@ function createWhatsApp(deps) {
     "/tela — procura mensagens abertas na tela",
     "/clicar 1 — clica no botão 1 da mensagem",
     "/ignorar — continua o fluxo sem clicar",
+    "/pdf nota joão — procura e manda um PDF",
+    "/enviar 2 — manda o PDF 2 da última lista",
   ].join("\n");
   const helpText = () => HELP + (deps.ia && deps.ia.isReady() ? "\n\n🧠 Você também pode pedir com suas palavras, ex.: \"roda a nota do cliente João\"." : "");
 
@@ -344,6 +354,8 @@ function createWhatsApp(deps) {
     const click = text.match(/^\/clicar\s*[: ]?\s*(.+)$/i);
     if (click) return clickCommand(click[1], reply);
     if (/^\/clicar\s*$/i.test(text)) return reply("Diga qual botão: /clicar 1");
+    const pdf = text.match(/^\/(?:pdf|arquivo)\b\s*[: ]?\s*(.*)$/i);
+    if (pdf) return pdfCommand(pdf[1], reply, chatOf(reply));
     const m = text.toLowerCase().match(/^\/([a-zçã-]+)\s*[: ]?\s*(\d+)?\s*$/);
     if (!m) return reply(`Não entendi "${text}".\n\n${helpText()}`);
     const [, cmd, arg] = m;
@@ -401,6 +413,11 @@ function createWhatsApp(deps) {
       return;
     }
 
+    if (cmd === "enviar") {
+      if (!arg) return reply("Diga qual arquivo: /enviar 1");
+      return sendPicked(parseInt(arg, 10), reply, chatOf(reply));
+    }
+
     if (cmd === "ignorar") {
       if (!pending) return reply("Não há nenhuma mensagem esperando resposta.");
       const resumed = resumePending();
@@ -408,6 +425,70 @@ function createWhatsApp(deps) {
     }
 
     return reply(`Comando desconhecido: /${cmd}\n\n${helpText()}`);
+  }
+
+  // ---- Envio de PDFs ----
+  // A conversa de onde veio o pedido (para a escolha "/enviar 2" valer só nela).
+  const chatOf = (reply) => reply.chat || "local";
+
+  async function sendFile(f, reply) {
+    if (f.size > files.MAX_SIZE) return reply(`⚠ *${f.name}* tem ${files.fmtSize(f.size)}, grande demais para mandar (limite 100 MB).`);
+    let data;
+    try { data = fs.readFileSync(f.path); } catch (e) { return reply(`❌ Não consegui abrir *${f.name}*: ${e.message}`); }
+    deps.log(`📱 Enviando PDF: ${f.path}`);
+    return reply(`📄 ${f.name}`, { document: data, fileName: f.name, mimetype: "application/pdf" });
+  }
+
+  // Ação de fluxo "Enviar arquivo no WhatsApp".
+  // to: número (DDI+DDD) ou vazio; chat: conversa que iniciou o fluxo (se veio do WhatsApp).
+  async function sendFileTo({ file, to, caption, chat }) {
+    const current = sock;
+    if (!current || status !== "connected") throw new Error("o WhatsApp não está conectado (aba WhatsApp → Conectar)");
+    const f = files.resolveFile(file);
+    if (f.size > files.MAX_SIZE) throw new Error(`${f.name} tem ${files.fmtSize(f.size)}, acima do limite de 100 MB`);
+    let jid;
+    const d = digits(to);
+    if (String(to || "").trim()) {
+      if (d.length < 10) throw new Error(`número inválido "${to}" (use DDI + DDD + número, ex.: 5511999998888)`);
+      // Confere no WhatsApp (resolve também o 9º dígito dos números do Brasil).
+      let r = null;
+      try { [r] = (await current.onWhatsApp(d)) || []; } catch {}
+      if (r && r.exists === false) throw new Error(`o número ${d} não tem WhatsApp`);
+      jid = r && r.jid ? r.jid : `${d}@s.whatsapp.net`;
+    } else {
+      jid = chat || notifyJid();
+    }
+    if (!jid) throw new Error("não sei para quem mandar: preencha o campo Para");
+    const res = await current.sendMessage(jid, { document: fs.readFileSync(f.path), fileName: f.name, mimetype: files.mimeOf(f.name), caption: caption || "" });
+    if (res && res.key && res.key.id) sentByUs.add(res.key.id);
+    deps.log(`📱 Arquivo enviado no WhatsApp: ${f.name}`);
+    return f.path;
+  }
+
+  async function pdfCommand(query, reply, chat) {
+    const folders = config.fileFolders || [];
+    if (!folders.length) return reply("Nenhuma pasta liberada para envio de arquivos. No AutoFlow, abra a aba *WhatsApp* → *Arquivos que o robô pode enviar* e adicione a pasta dos PDFs.");
+    const found = files.searchPdfs(folders, query);
+    const p = files.pick(found, files.wantsLatest(query));
+    if (p.kind === "none") {
+      return reply(found.terms.length
+        ? `Não achei nenhum PDF com "${found.terms.join(" ")}" nas pastas liberadas.`
+        : "Não achei nenhum PDF nas pastas liberadas.");
+    }
+    if (p.kind === "one") { filePick = null; return sendFile(p.file, reply); }
+    filePick = { chat, list: p.list, at: Date.now() };
+    const lines = p.list.map((f, i) => `*${i + 1}.* ${f.name} _(${files.fmtDate(f.mtime)}, ${files.fmtSize(f.size)})_`);
+    return reply(`${found.terms.length ? "Achei estes PDFs" : "PDFs mais recentes"}:\n${lines.join("\n")}\n\nQual eu mando? Responda */enviar 1*${deps.ia && deps.ia.isReady() ? " (ou só o número)" : ""}.`);
+  }
+
+  async function sendPicked(n, reply, chat) {
+    if (!filePick || filePick.chat !== chat || Date.now() - filePick.at > 10 * 60000) {
+      return reply("Não há uma lista de PDFs para escolher. Peça com */pdf* e o nome, ex.: */pdf nota joão*.");
+    }
+    const f = filePick.list[n - 1];
+    if (!f) return reply(`Escolha um número de 1 a ${filePick.list.length}.`);
+    filePick = null;
+    return sendFile(f, reply);
   }
 
   // ---- Mensagens sem "/" (IA local) ----
@@ -420,7 +501,8 @@ function createWhatsApp(deps) {
     const hasVars = vars && Object.keys(vars).length;
     await reply(`▶ Executando *${f.name}*${hasVars ? ` com ${fmtVals(vars)}` : ""}...`);
     const t0 = Date.now();
-    const r = await deps.runFlow(f, vars || {});
+    // _waChat: para a ação "Enviar arquivo no WhatsApp" responder na mesma conversa.
+    const r = await deps.runFlow(f, { ...(vars || {}), _waChat: reply.chat && reply.chat !== "local" ? reply.chat : "" });
     const secs = ((Date.now() - t0) / 1000).toFixed(1);
     const out = r.last ? `\n\nSaída: ${String(r.last).replace(/\s+/g, " ").slice(0, 300)}` : "";
     if (r.status === "done") return reply(`✅ *${f.name}* concluído em ${secs}s.${out}`);
@@ -454,6 +536,8 @@ function createWhatsApp(deps) {
   async function handleNatural(text, reply, chat) {
     // Continuação de uma conversa (valor pedido ou confirmação), por até 5 minutos.
     if (talk && (talk.chat !== chat || Date.now() - talk.at > 5 * 60000)) talk = null;
+    // Resposta com só o número, depois de uma lista de PDFs.
+    if (!talk && filePick && filePick.chat === chat && /^\d{1,2}$/.test(text.trim())) return sendPicked(parseInt(text, 10), reply, chat);
     if (talk) {
       if (NO.test(text)) { talk = null; return reply("Ok, cancelei. Não vou rodar nada."); }
       if (talk.step === "valor") {
@@ -492,6 +576,7 @@ function createWhatsApp(deps) {
       case "print": return handleCommand("/print", reply);
       case "tela": return handleCommand("/tela", reply);
       case "ignorar": return handleCommand("/ignorar", reply);
+      case "enviar_pdf": return pdfCommand(r.arquivo || text, reply, chat);
       case "clicar":
         if (!r.botao) return reply(`Em qual botão? ${describeDialog(pending.dialog)}`);
         return clickCommand(r.botao, reply);
@@ -506,7 +591,9 @@ function createWhatsApp(deps) {
     if (config.enabled && fs.existsSync(path.join(AUTH, "creds.json"))) connect();
   }
 
-  return { getState, connect, disconnect, saveConfig, autoStart, handleCommand, handleNatural, runningChanged, _onDialog: onDialog };
+  return { getState, connect, disconnect, saveConfig, autoStart, handleCommand, handleNatural, runningChanged, sendFileTo, _onDialog: onDialog,
+    // Só para testes: usa uma conexão simulada.
+    _useSocket(fake, fakeLib) { sock = fake; lib = fakeLib; status = "connected"; } };
 }
 
 module.exports = { createWhatsApp };

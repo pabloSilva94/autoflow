@@ -68,6 +68,7 @@ const LABELS = {
   press_keys: "Teclas",
   mouse_pos: "Posição do mouse",
   mouse_scroll: "Rolar",
+  whatsapp_file: "Enviar arquivo no WhatsApp",
 };
 
 const render = (s, ctx) => {
@@ -221,6 +222,9 @@ async function waitFor(ms, ctl) {
 
 async function executeSingleStep(type, p, ctx) {
   switch (type) {
+    case "whatsapp_file":
+      if (!wa) throw new Error("WhatsApp indisponível");
+      return wa.sendFileTo({ file: p.file, to: p.to, caption: p.caption, chat: ctx._waChat });
     case "http": {
       const method = (p.method || "GET").toUpperCase();
       const opts = { method, headers: JSON.parse(p.headers || "{}") };
@@ -772,6 +776,10 @@ ipcMain.handle("wa:get", () => wa.getState());
 ipcMain.handle("wa:connect", () => wa.connect());
 ipcMain.handle("wa:disconnect", (_, logout) => wa.disconnect(!!logout));
 ipcMain.handle("wa:config", (_, c) => wa.saveConfig(c || {}));
+ipcMain.handle("wa:pickFolder", async () => {
+  const r = await dialog.showOpenDialog(win, { title: "Pasta com os arquivos que o robô pode enviar", properties: ["openDirectory", "multiSelections"] });
+  return r.canceled ? [] : r.filePaths;
+});
 ipcMain.handle("ia:get", () => ia.getState());
 ipcMain.handle("ia:config", (_, c) => ia.saveConfig(c || {}));
 ipcMain.handle("ia:download", (_, id) => { ia.startDownload(id).catch(() => {}); return ia.getState(); });

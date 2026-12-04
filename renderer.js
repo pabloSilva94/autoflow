@@ -72,6 +72,11 @@ const ACTIONS = {
     { k: 'name', l: 'Nome', d: 'minha_var' },
     { k: 'value', l: 'Valor', d: '{{last}}' },
     { k: 'repeat', l: 'Repetições (vezes)', d: '1' }] },
+  whatsapp_file: { label: 'Enviar arquivo no WhatsApp', fields: [
+    { k: 'file', l: 'Arquivo (caminho, ou pasta\\*.pdf para mandar o mais novo)', d: 'C:\\pasta\\*.pdf' },
+    { k: 'caption', l: 'Mensagem junto (opcional)', d: '', multi: true },
+    { k: 'to', l: 'Para (vazio = conversa que pediu o fluxo; ou número com DDI+DDD)', d: '' },
+    { k: 'repeat', l: 'Repetições (vezes)', d: '1' }] },
   if_contains: { label: 'Parar se NÃO contiver texto', fields: [
     { k: 'text', l: 'Texto procurado na saída anterior', d: '' },
     { k: 'repeat', l: 'Repetições (vezes)', d: '1' }] }
@@ -82,7 +87,7 @@ const ACTION_GROUPS = [
   { label: 'Teclado', items: ['type_text', 'press_keys'] },
   { label: 'Web e rede', items: ['http', 'http_upload', 'web_upload'] },
   { label: 'Arquivos e sistema', items: ['command', 'open', 'write_file'] },
-  { label: 'Comunicação', items: ['message', 'email'] },
+  { label: 'Comunicação', items: ['message', 'email', 'whatsapp_file'] },
   { label: 'Lógica e controle', items: ['delay', 'set_var', 'if_contains'] }
 ];
 
@@ -100,6 +105,7 @@ const ACTION_META = {
   write_file: { icon: '📝', desc: 'Grava (ou adiciona) um conteúdo em um arquivo, com opção para quando ele já existir.' },
   message: { icon: '💬', desc: 'Mostra uma janela de aviso na tela com título e texto.' },
   email: { icon: '✉️', desc: 'Envia um e-mail usando um servidor SMTP (ex.: Gmail com senha de app).' },
+  whatsapp_file: { icon: '📎', desc: 'Manda um arquivo pelo WhatsApp conectado. Use pasta\\*.pdf para mandar o arquivo mais novo (ex.: a nota que o fluxo acabou de gerar).' },
   delay: { icon: '⏱️', desc: 'Pausa o fluxo por alguns segundos antes de seguir para a próxima ação.' },
   set_var: { icon: '📦', desc: 'Cria ou altera uma variável para usar depois com {{nome}}.' },
   if_contains: { icon: '🔀', desc: 'Encerra o fluxo se a saída da ação anterior não contiver o texto procurado.' }
@@ -907,7 +913,24 @@ function renderWa(s) {
     $('waWatch').checked = s.config.watchDialogs !== false;
     $('waAllowed').value = s.config.allowed.join('\n');
   }
+  const folders = s.config.fileFolders || [];
+  $('waFolders').innerHTML = folders.length
+    ? folders.map((f, i) => `<div class="wa-folder"><span title="${esc(f)}">📁 ${esc(f)}</span><button class="mini" data-rm-folder="${i}">Remover</button></div>`).join('')
+    : '<small>Nenhuma pasta liberada ainda.</small>';
 }
+$('waAddFolder').onclick = async () => {
+  const picked = await window.api.waPickFolder();
+  if (!picked || !picked.length) return;
+  const s = await window.api.waGet();
+  renderWa(await window.api.waConfig({ ...s.config, fileFolders: [...(s.config.fileFolders || []), ...picked] }));
+};
+$('waFolders').addEventListener('click', async (e) => {
+  const b = e.target.closest('[data-rm-folder]');
+  if (!b) return;
+  const s = await window.api.waGet();
+  const list = (s.config.fileFolders || []).filter((_, i) => i !== parseInt(b.dataset.rmFolder, 10));
+  renderWa(await window.api.waConfig({ ...s.config, fileFolders: list }));
+});
 $('waConnect').onclick = async () => renderWa(await window.api.waConnect());
 $('waOff').onclick = async () => renderWa(await window.api.waDisconnect(false));
 $('waLogout').onclick = async () => {
@@ -1001,6 +1024,7 @@ function explainIa(r) {
     tela: 'Procuraria mensagens abertas na tela (/tela)',
     clicar: `Clicaria no botão "${r.botao}"`,
     ignorar: 'Ignoraria a mensagem da tela',
+    enviar_pdf: `Procuraria um PDF${r.arquivo ? ` com "${r.arquivo}"` : ' (o mais recente)'} nas pastas liberadas e mandaria`,
     conversa: `Responderia: ${r.resposta}`,
     nao_entendi: 'Não entendeu: responderia pedindo para usar /comandos',
   }[r.acao] || r.acao;

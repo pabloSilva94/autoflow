@@ -127,6 +127,16 @@
       </div>
 
       <div class="card">
+        <h3>📄 Arquivos que o robô pode enviar</h3>
+        <p class="ia-intro">Peça um PDF pelo WhatsApp (<b>/pdf nota joão</b>, ou com a IA: <i>"me manda o pdf da nota do João"</i>) e o robô procura e manda o arquivo.
+          Ele só procura nas pastas abaixo, incluindo as subpastas.</p>
+        <div id="waFolders" class="wa-folders"></div>
+        <div class="row gap-sm">
+          <button id="waAddFolder">+ Adicionar pasta</button>
+        </div>
+      </div>
+
+      <div class="card">
         <div class="row between">
           <h3>🧠 Assistente com IA</h3>
           <span id="iaStatus" class="wa-status"></span>
@@ -158,7 +168,9 @@
 /print             manda um print da tela
 /tela              procura mensagens abertas e manda o print com os botões
 /clicar 1          clica no botão 1 da mensagem (ou /clicar Sim)
-/ignorar           continua o fluxo pausado sem clicar</pre>
+/ignorar           continua o fluxo pausado sem clicar
+/pdf nota joão     procura um PDF nas pastas liberadas e manda
+/enviar 2          manda o PDF 2 da lista que o robô mostrou</pre>
       </div>
     </div>
 
