@@ -443,6 +443,7 @@ function createWhatsApp(deps) {
       talk.step = "confirmar";
       talk.at = Date.now();
       const vals = Object.keys(talk.valores).length ? ` com ${fmtVals(talk.valores)}` : "";
+      if (talk.unsure) return reply(`🤔 Não tenho certeza se entendi. Você quer rodar *${f.name}*${vals}? Responda *sim* ou *não*.`);
       return reply(`Vou rodar *${f.name}*${vals}. Confirma? Responda *sim* ou *não*.`);
     }
     const vars = talk.valores;
@@ -482,7 +483,7 @@ function createWhatsApp(deps) {
         const f = flows[r.fluxo - 1];
         if (!f.steps.length) return reply(`O fluxo *${f.name}* não tem nenhuma ação.`);
         const iaCfg = deps.ia.getState().config;
-        talk = { chat, flowId: f.id, valores: r.valores, faltando: r.faltando, confirm: iaCfg.confirm || r.certeza !== "alta", step: null, at: Date.now() };
+        talk = { chat, flowId: f.id, valores: r.valores, faltando: r.faltando, confirm: iaCfg.confirm || r.certeza !== "alta", unsure: r.certeza !== "alta", step: null, at: Date.now() };
         return advanceTalk(reply);
       }
       case "listar": return handleCommand("/comandos", reply);

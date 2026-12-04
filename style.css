@@ -788,3 +788,7 @@ button.mini:hover:not(:disabled) {
 .ia-test { margin: 10px 0 6px; }
 .ia-test input { flex: 1; }
 .wa-status[data-status="error"] { color: #ef5350; }
+
+/* Aba WhatsApp: rola quando os cards não cabem na tela */
+#viewWa { overflow-y: auto; padding-right: 6px; }
+#viewWa > .card { flex: none; }
