@@ -316,6 +316,17 @@ function createIA(deps) {
       const rel = flows.findIndex((f) => nameRelated(text, f));
       if (rel >= 0) { r.acao = "rodar"; idx = rel; }
     }
+    // "quero cadastrar um produto": às vezes a IA acha o fluxo mas responde outra coisa
+    // ("não entendi", "conversa", "listar", ou "clicar" sem mensagem na tela).
+    // Se a frase bate com o nome de um fluxo (o escolhido, ou um só), é para rodar.
+    const pedeLista = /(lista|quais|que voce|o que|fluxos|comandos|sabe fazer|consegue fazer|ajuda)/.test(norm(text));
+    if (["nao_entendi", "conversa"].includes(r.acao) || (r.acao === "listar" && !pedeLista) || (["clicar", "ignorar"].includes(r.acao) && !dialog)) {
+      if (idx < 0 || !nameRelated(text, flows[idx])) {
+        const rel = flows.map((f, i) => (nameRelated(text, f) ? i : -1)).filter((i) => i >= 0);
+        if (rel.length === 1) idx = rel[0];
+      }
+      if (idx >= 0 && nameRelated(text, flows[idx])) r.acao = "rodar";
+    }
     r.fluxo = idx + 1;
     r.valores = {};
     if (r.acao === "rodar" && idx >= 0) {
@@ -354,7 +365,10 @@ function createIA(deps) {
         const valor = String((r.valores || {})[nome] || "").trim();
         // Só aceita o que está na mensagem de verdade (evita valor inventado pela IA).
         const nv = norm(valor);
-        const junk = /^(roda|rodar|executa|executar|faz|faca|fluxo|o|a|\d{1,3})$/.test(nv) || norm(flow.name).includes(nv);
+        // "produto novo" em "Cadastrar produto": só repete o nome do fluxo, não é um valor.
+        const nameW = new Set(norm(flow.name).split(/[^a-z0-9]+/));
+        const rest = nv.split(/\s+/).filter((w) => w && !nameW.has(w) && !/^(um|uma|uns|umas|o|a|os|as|de|do|da|novo|nova|novos|novas)$/.test(w));
+        const junk = /^(roda|rodar|executa|executar|faz|faca|fluxo|o|a|\d{1,3})$/.test(nv) || !rest.length;
         if (valor && !junk && !valor.includes("{{") && norm(r.text).includes(nv)) out.valores[nome] = valor;
       }
       out.faltando = inputs.filter((i) => !(i in out.valores));

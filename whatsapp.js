@@ -10,6 +10,26 @@ const fs = require("fs");
 const QRCode = require("qrcode");
 const screen = require("./screen");
 const files = require("./files");
+const { flowInputs } = require("./ia");
+
+// Perguntas que o fluxo define para cada {{variável}} (texto e opções), usadas
+// quando a IA conversa para pegar os valores antes de rodar.
+const normTxt = (s) => String(s || "").normalize("NFD").replace(/[̀-ͯ]/g, "").toLowerCase().replace(/\s+/g, " ").trim();
+const optList = (s) => String(s || "").split(/[\n,;]/).map((x) => x.trim()).filter(Boolean);
+function askOf(f, name) {
+  const q = (f.perguntas || {})[name] || {};
+  return { texto: String(q.texto || "").trim(), opcoes: optList(q.opcoes) };
+}
+// Acha a opção pelo número ("2") ou pelo nome ("cozinha", "impressora da cozinha").
+function matchOpt(text, opcoes) {
+  const t = normTxt(text).replace(/^(a|o|na|no|da|do)\s+/, "");
+  if (/^\d{1,2}$/.test(t)) return opcoes[parseInt(t, 10) - 1] || null;
+  const exact = opcoes.find((o) => normTxt(o) === t);
+  if (exact) return exact;
+  const part = opcoes.filter((o) => { const n = normTxt(o); return t && (n.includes(t) || t.includes(n)); });
+  return part.length === 1 ? part[0] : null;
+}
+const fmtOpts = (opcoes) => opcoes.map((o, i) => `*${i + 1}.* ${o}`).join("\n");
 
 // Logger mudo exigido pelo Baileys (o que importa vai para o log do AutoFlow).
 const silent = {
@@ -364,7 +384,7 @@ function createWhatsApp(deps) {
 
     if (["comandos", "ajuda", "help", "menu"].includes(cmd)) {
       if (!flows.length) return reply("Você ainda não tem fluxos no AutoFlow.");
-      const list = flows.map((f, i) => `*${i + 1}.* ${f.name} (${f.steps.length} ação${f.steps.length === 1 ? "" : "ões"})`).join("\n");
+      const list = flows.map((f, i) => `*${i + 1}.* ${f.name} (${f.steps.length} ${f.steps.length === 1 ? "ação" : "ações"})`).join("\n");
       const iaHint = deps.ia && deps.ia.isReady() ? '\nOu peça com suas palavras, ex.: "roda o fluxo 1".' : "";
       return reply(`*Seus fluxos*\n${list}\n\nPara executar: /run-comando:1${iaHint}`);
     }
@@ -516,16 +536,32 @@ function createWhatsApp(deps) {
   async function advanceTalk(reply) {
     const f = deps.getFlows().find((x) => x.id === talk.flowId);
     if (!f) { talk = null; return reply("Esse fluxo não existe mais."); }
+    talk.at = Date.now();
+    // Sem certeza do fluxo: confirma antes de começar a fazer perguntas.
+    if (talk.unsure) {
+      talk.step = "certeza";
+      const vals = Object.keys(talk.valores).length ? ` com ${fmtVals(talk.valores)}` : "";
+      return reply(`🤔 Não tenho certeza se entendi. Você quer rodar *${f.name}*${vals}? Responda *sim* ou *não*.`);
+    }
     if (talk.faltando.length) {
       talk.step = "valor";
-      talk.at = Date.now();
-      return reply(`Para rodar *${f.name}* preciso de *${talk.faltando[0]}*. Qual é?\n_(ou responda *cancelar*)_`);
+      const name = talk.faltando[0];
+      const q = askOf(f, name);
+      const head = talk.asked ? "" : `📝 *${f.name}*\n`;
+      talk.asked = (talk.asked || 0) + 1;
+      let msg = head + (q.texto || `Preciso de *${name}*. Qual é?`);
+      if (q.opcoes.length) msg += `\n${fmtOpts(q.opcoes)}\n_Responda o número ou o nome._`;
+      return reply(msg + "\n_(ou responda *cancelar*)_");
     }
     if (talk.confirm) {
       talk.step = "confirmar";
-      talk.at = Date.now();
-      const vals = Object.keys(talk.valores).length ? ` com ${fmtVals(talk.valores)}` : "";
-      if (talk.unsure) return reply(`🤔 Não tenho certeza se entendi. Você quer rodar *${f.name}*${vals}? Responda *sim* ou *não*.`);
+      const order = flowInputs(f);
+      const keys = Object.keys(talk.valores).sort((a, b) => order.indexOf(a) - order.indexOf(b));
+      if (talk.resumo && keys.length) {
+        const lines = keys.map((k) => `• *${k}*: ${talk.valores[k]}`).join("\n");
+        return reply(`Confere os dados de *${f.name}*:\n${lines}\n\nEstá certo? Responda *sim* para rodar ou *não* para cancelar.`);
+      }
+      const vals = keys.length ? ` com ${fmtVals(talk.valores)}` : "";
       return reply(`Vou rodar *${f.name}*${vals}. Confirma? Responda *sim* ou *não*.`);
     }
     const vars = talk.valores;
@@ -541,7 +577,21 @@ function createWhatsApp(deps) {
     if (talk) {
       if (NO.test(text)) { talk = null; return reply("Ok, cancelei. Não vou rodar nada."); }
       if (talk.step === "valor") {
-        talk.valores[talk.faltando.shift()] = text;
+        const f = deps.getFlows().find((x) => x.id === talk.flowId);
+        const name = talk.faltando[0];
+        let v = text.trim();
+        const q = f ? askOf(f, name) : { opcoes: [] };
+        if (q.opcoes.length) {
+          const m = matchOpt(v, q.opcoes);
+          if (!m) { talk.at = Date.now(); return reply(`Não achei "${v}" nas opções. Escolha uma:\n${fmtOpts(q.opcoes)}\n_(ou responda *cancelar*)_`); }
+          v = m;
+        }
+        talk.faltando.shift();
+        talk.valores[name] = v;
+        return advanceTalk(reply);
+      }
+      if (talk.step === "certeza" && YES.test(text)) {
+        talk.unsure = false;
         return advanceTalk(reply);
       }
       if (talk.step === "confirmar" && YES.test(text)) {
@@ -567,7 +617,15 @@ function createWhatsApp(deps) {
         const f = flows[r.fluxo - 1];
         if (!f.steps.length) return reply(`O fluxo *${f.name}* não tem nenhuma ação.`);
         const iaCfg = deps.ia.getState().config;
-        talk = { chat, flowId: f.id, valores: r.valores, faltando: r.faltando, confirm: iaCfg.confirm || r.certeza !== "alta", unsure: r.certeza !== "alta", step: null, at: Date.now() };
+        // Valor que a IA tirou da frase mas não bate com as opções: pergunta de novo.
+        const valores = {};
+        for (const [k, v] of Object.entries(r.valores || {})) {
+          const q = askOf(f, k);
+          const m = q.opcoes.length ? matchOpt(v, q.opcoes) : v;
+          if (m) valores[k] = m;
+        }
+        const faltando = flowInputs(f).filter((k) => !(k in valores));
+        talk = { chat, flowId: f.id, valores, faltando, confirm: iaCfg.confirm || !!f.iaResumo, resumo: !!f.iaResumo, unsure: r.certeza !== "alta", step: null, at: Date.now() };
         return advanceTalk(reply);
       }
       case "listar": return handleCommand("/comandos", reply);

@@ -36,6 +36,7 @@
           <input id="name" class="title" placeholder="Nome do fluxo">
           <select id="flowFolder" class="folder-select" title="Pasta do fluxo"></select>
           <label class="switch"><input type="checkbox" id="enabled"> Ativo</label>
+          <button id="btnAsk" title="O que a IA pergunta no WhatsApp antes de rodar este fluxo">💬 Perguntas</button>
           <button id="btnRun">▶ Executar agora</button>
           <button id="btnRunPause" disabled title="Pausar / retomar a execução (F10)">⏸ Pausar</button>
           <button id="btnRunStop" class="danger" disabled title="Finalizar a execução (F12)">⏹ Parar</button>
@@ -209,6 +210,18 @@
       <button id="dlgOk" class="primary">Salvar</button>
     </div>
     <div id="tipBox" class="tip-box" hidden></div>
+  </dialog>
+
+  <dialog id="dlgAsk">
+    <h3>💬 Perguntas da IA</h3>
+    <p class="ia-intro">Quando você pedir este fluxo pelo WhatsApp (ex.: <i>"quero cadastrar um produto"</i>), a IA pergunta, nesta ordem, cada valor que você não disse.
+      Os valores entram nas ações onde está escrito <b>{{nome}}</b>.</p>
+    <div id="askList"></div>
+    <label class="switch"><input type="checkbox" id="askResumo"> No fim, mostrar um resumo dos dados e pedir confirmação antes de rodar</label>
+    <div class="row end">
+      <button id="askCancel">Cancelar</button>
+      <button id="askOk" class="primary">Salvar</button>
+    </div>
   </dialog>
 
   <dialog id="dlgFolder" class="small-dlg">

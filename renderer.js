@@ -363,6 +363,63 @@ $('folderCancel').onclick = () => $('dlgFolder').close();
 $('folderOk').onclick = saveFolderDialog;
 $('folderName').onkeydown = (e) => { if (e.key === 'Enter') { e.preventDefault(); saveFolderDialog(); } };
 
+// ---- Perguntas da IA: o que perguntar no WhatsApp para cada {{variável}} do fluxo ----
+// Mesma regra do ia.js: {{nome}} usado nas ações e não criado antes por "Definir variável".
+function flowInputs(f) {
+  const defined = new Set(['last', 'now']);
+  const inputs = [];
+  for (const st of f.steps || []) {
+    for (const [k, v] of Object.entries(st.params || {})) {
+      if (k === 'password' || typeof v !== 'string') continue;
+      for (const m of v.matchAll(/\{\{(\w+)\}\}/g)) {
+        if (!defined.has(m[1]) && !inputs.includes(m[1])) inputs.push(m[1]);
+      }
+    }
+    if (st.type === 'set_var' && st.params && st.params.name) defined.add(st.params.name);
+  }
+  return inputs;
+}
+
+function openAskDialog() {
+  const f = flow();
+  if (!f) return;
+  const inputs = flowInputs(f);
+  const qs = f.perguntas || {};
+  $('askList').innerHTML = inputs.length
+    ? inputs.map((n) => {
+        const q = qs[n] || {};
+        return `<div class="ask-row" data-var="${esc(n)}">
+          <div class="ask-var">{{${esc(n)}}}</div>
+          <input data-k="texto" value="${esc(q.texto || '')}" placeholder="Pergunta. Ex.: Qual é o ${esc(n)}?">
+          <input data-k="opcoes" value="${esc(q.opcoes || '')}" placeholder="Opções (opcional), separadas por vírgula. Ex.: Bebidas, Lanches">
+        </div>`;
+      }).join('')
+    : '<div class="ask-empty">Este fluxo ainda não usa nenhuma variável. Coloque <b>{{nome}}</b> nas ações (ex.: Digitar texto <b>{{produto}}</b>) e ela aparece aqui para você escrever a pergunta.</div>';
+  $('askResumo').checked = !!f.iaResumo;
+  $('dlgAsk').showModal();
+}
+
+function saveAskDialog() {
+  const f = flow();
+  if (!f) return;
+  const perguntas = {};
+  $('askList').querySelectorAll('.ask-row').forEach((row) => {
+    const texto = row.querySelector('[data-k="texto"]').value.trim();
+    const opcoes = row.querySelector('[data-k="opcoes"]').value.trim();
+    if (texto || opcoes) perguntas[row.dataset.var] = { texto, opcoes };
+  });
+  // Mantém perguntas de variáveis que sumiram do fluxo (caso a ação volte depois).
+  const keep = Object.fromEntries(Object.entries(f.perguntas || {}).filter(([k]) => !flowInputs(f).includes(k)));
+  f.perguntas = { ...keep, ...perguntas };
+  f.iaResumo = $('askResumo').checked;
+  persist();
+  $('dlgAsk').close();
+}
+
+$('btnAsk').onclick = openAskDialog;
+$('askCancel').onclick = () => $('dlgAsk').close();
+$('askOk').onclick = saveAskDialog;
+
 $('flowFolder').onchange = () => {
   const f = flow();
   if (!f) return;
