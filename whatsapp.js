@@ -1,6 +1,7 @@
 // ---- Controle do AutoFlow pelo WhatsApp (Baileys) ----
 // Conecta como um "aparelho conectado" (igual ao WhatsApp Web), lê as mensagens
-// que chegam e executa os comandos que começam com "/".
+// que chegam e executa os comandos que começam com "/". Se a IA local estiver
+// ligada, as mensagens sem "/" são interpretadas por ela (ver ia.js).
 // Só obedece aos números autorizados (e, se ligado, às mensagens que o próprio
 // número conectado manda para si mesmo).
 
@@ -19,7 +20,7 @@ const silent = {
 const digits = (s) => String(s || "").replace(/\D/g, "");
 
 function createWhatsApp(deps) {
-  // deps: { userData, log, send, getFlows, runFlow, pauseRun, stopRun, getRunning }
+  // deps: { userData, log, send, getFlows, runFlow, pauseRun, stopRun, getRunning, ia? }
   const CONFIG = path.join(deps.userData, "whatsapp.json");
   const AUTH = path.join(deps.userData, "whatsapp-auth");
 
@@ -38,6 +39,7 @@ function createWhatsApp(deps) {
   const sentByUs = new Set();
   let watcher = null;  // vigia de mensagens na tela (só enquanto um fluxo roda)
   let pending = null;  // { dialog, resume: [ids de fluxos pausados por causa dela] }
+  let talk = null;     // conversa com a IA: { chat, flowId, valores, faltando, step: "valor"|"confirmar", at }
 
   const pushState = () => deps.send("wa:state", getState());
   function getState() {
@@ -182,7 +184,8 @@ function createWhatsApp(deps) {
       if (seen.size > 2000) seen.clear();
 
       const text = textOf(msg);
-      if (!text.startsWith("/")) continue;
+      const isCmd = text.startsWith("/");
+      if (!text || (!isCmd && !(deps.ia && deps.ia.isReady()))) continue;
       // Ignora o histórico antigo que chega ao conectar.
       const ts = Number(msg.messageTimestamp || 0) * 1000;
       if (ts && ts < connectedAt - 10000) continue;
@@ -201,13 +204,14 @@ function createWhatsApp(deps) {
         allowed = !!n && config.allowed.some((a) => n === a || n.endsWith(a) || a.endsWith(n));
       }
       if (!allowed) {
-        if (!key.fromMe) deps.log(`📱 WhatsApp: comando de ${who} ignorado (número não autorizado)`);
+        if (!key.fromMe && isCmd) deps.log(`📱 WhatsApp: comando de ${who} ignorado (número não autorizado)`);
         continue;
       }
       deps.log(`📱 WhatsApp (${who}): ${text}`);
       if (config.lastJid !== jid) saveConfig({ ...config, lastJid: jid });
       const reply = (t, image) => send(current, jid, t, image);
-      await handleCommand(text, reply);
+      if (isCmd) await handleCommand(text, reply);
+      else await handleNatural(text, reply, jid);
     }
   }
 
@@ -326,6 +330,7 @@ function createWhatsApp(deps) {
     "/clicar 1 — clica no botão 1 da mensagem",
     "/ignorar — continua o fluxo sem clicar",
   ].join("\n");
+  const helpText = () => HELP + (deps.ia && deps.ia.isReady() ? "\n\n🧠 Você também pode pedir com suas palavras, ex.: \"roda a nota do cliente João\"." : "");
 
   function pickRunning(arg, flows) {
     const running = deps.getRunning(); // [{ id, paused, step }]
@@ -340,7 +345,7 @@ function createWhatsApp(deps) {
     if (click) return clickCommand(click[1], reply);
     if (/^\/clicar\s*$/i.test(text)) return reply("Diga qual botão: /clicar 1");
     const m = text.toLowerCase().match(/^\/([a-zçã-]+)\s*[: ]?\s*(\d+)?\s*$/);
-    if (!m) return reply(`Não entendi "${text}".\n\n${HELP}`);
+    if (!m) return reply(`Não entendi "${text}".\n\n${helpText()}`);
     const [, cmd, arg] = m;
     const nameOf = (id) => (flows.find((f) => f.id === id) || {}).name || "?";
     const numOf = (id) => flows.findIndex((f) => f.id === id) + 1;
@@ -348,7 +353,8 @@ function createWhatsApp(deps) {
     if (["comandos", "ajuda", "help", "menu"].includes(cmd)) {
       if (!flows.length) return reply("Você ainda não tem fluxos no AutoFlow.");
       const list = flows.map((f, i) => `*${i + 1}.* ${f.name} (${f.steps.length} ação${f.steps.length === 1 ? "" : "ões"})`).join("\n");
-      return reply(`*Seus fluxos*\n${list}\n\nPara executar: /run-comando:1`);
+      const iaHint = deps.ia && deps.ia.isReady() ? '\nOu peça com suas palavras, ex.: "roda o fluxo 1".' : "";
+      return reply(`*Seus fluxos*\n${list}\n\nPara executar: /run-comando:1${iaHint}`);
     }
 
     if (["run-comando", "run", "executar", "rodar"].includes(cmd)) {
@@ -356,17 +362,7 @@ function createWhatsApp(deps) {
       const f = flows[parseInt(arg, 10) - 1];
       if (!f) return reply(`Não existe o fluxo ${arg}. Veja a lista com /comandos`);
       if (!f.steps.length) return reply(`O fluxo *${f.name}* não tem nenhuma ação.`);
-      if (deps.getRunning().some((r) => r.id === f.id)) return reply(`⚠ *${f.name}* já está em execução.`);
-      await reply(`▶ Executando *${f.name}*...`);
-      const t0 = Date.now();
-      const r = await deps.runFlow(f);
-      const secs = ((Date.now() - t0) / 1000).toFixed(1);
-      const out = r.last ? `\n\nSaída: ${String(r.last).replace(/\s+/g, " ").slice(0, 300)}` : "";
-      if (r.status === "done") return reply(`✅ *${f.name}* concluído em ${secs}s.${out}`);
-      if (r.status === "stopped") return reply(`⏹ *${f.name}* foi finalizado no passo ${r.step}.`);
-      if (r.status === "condition") return reply(`ℹ *${f.name}* encerrado no passo ${r.step}: condição não atendida.`);
-      if (r.status === "busy") return reply(`⚠ *${f.name}* já está em execução.`);
-      return reply(`❌ *${f.name}* deu erro no passo ${r.step}: ${r.message}`);
+      return runAndReport(f, reply);
     }
 
     if (cmd === "status") {
@@ -411,7 +407,97 @@ function createWhatsApp(deps) {
       return reply(resumed.length ? `▶ Ok, ignorei a mensagem e retomei *${resumed.join(", ")}*.` : "Ok, ignorei a mensagem.");
     }
 
-    return reply(`Comando desconhecido: /${cmd}\n\n${HELP}`);
+    return reply(`Comando desconhecido: /${cmd}\n\n${helpText()}`);
+  }
+
+  // ---- Mensagens sem "/" (IA local) ----
+  const YES = /^(sim|s|ok|okay|pode|pode sim|confirmo|confirma|confirmado|bora|manda|isso|claro|yes|👍)[\s!.]*$/i;
+  const NO = /^(n[aã]o|n|cancela|cancelar|cancele|deixa|esquece|para|nope|👎)[\s!.]*$/i;
+  const fmtVals = (v) => Object.entries(v).map(([k, x]) => `*${k}* = ${x}`).join(", ");
+
+  async function runAndReport(f, reply, vars) {
+    if (deps.getRunning().some((r) => r.id === f.id)) return reply(`⚠ *${f.name}* já está em execução.`);
+    const hasVars = vars && Object.keys(vars).length;
+    await reply(`▶ Executando *${f.name}*${hasVars ? ` com ${fmtVals(vars)}` : ""}...`);
+    const t0 = Date.now();
+    const r = await deps.runFlow(f, vars || {});
+    const secs = ((Date.now() - t0) / 1000).toFixed(1);
+    const out = r.last ? `\n\nSaída: ${String(r.last).replace(/\s+/g, " ").slice(0, 300)}` : "";
+    if (r.status === "done") return reply(`✅ *${f.name}* concluído em ${secs}s.${out}`);
+    if (r.status === "stopped") return reply(`⏹ *${f.name}* foi finalizado no passo ${r.step}.`);
+    if (r.status === "condition") return reply(`ℹ *${f.name}* encerrado no passo ${r.step}: condição não atendida.`);
+    if (r.status === "busy") return reply(`⚠ *${f.name}* já está em execução.`);
+    return reply(`❌ *${f.name}* deu erro no passo ${r.step}: ${r.message}`);
+  }
+
+  // Pergunta o próximo valor que falta, pede confirmação ou já executa.
+  async function advanceTalk(reply) {
+    const f = deps.getFlows().find((x) => x.id === talk.flowId);
+    if (!f) { talk = null; return reply("Esse fluxo não existe mais."); }
+    if (talk.faltando.length) {
+      talk.step = "valor";
+      talk.at = Date.now();
+      return reply(`Para rodar *${f.name}* preciso de *${talk.faltando[0]}*. Qual é?\n_(ou responda *cancelar*)_`);
+    }
+    if (talk.confirm) {
+      talk.step = "confirmar";
+      talk.at = Date.now();
+      const vals = Object.keys(talk.valores).length ? ` com ${fmtVals(talk.valores)}` : "";
+      return reply(`Vou rodar *${f.name}*${vals}. Confirma? Responda *sim* ou *não*.`);
+    }
+    const vars = talk.valores;
+    talk = null;
+    return runAndReport(f, reply, vars);
+  }
+
+  async function handleNatural(text, reply, chat) {
+    // Continuação de uma conversa (valor pedido ou confirmação), por até 5 minutos.
+    if (talk && (talk.chat !== chat || Date.now() - talk.at > 5 * 60000)) talk = null;
+    if (talk) {
+      if (NO.test(text)) { talk = null; return reply("Ok, cancelei. Não vou rodar nada."); }
+      if (talk.step === "valor") {
+        talk.valores[talk.faltando.shift()] = text;
+        return advanceTalk(reply);
+      }
+      if (talk.step === "confirmar" && YES.test(text)) {
+        talk.confirm = false;
+        return advanceTalk(reply);
+      }
+      talk = null; // mandou outra coisa: trata como um pedido novo
+    }
+
+    const flows = deps.getFlows();
+    let r;
+    try {
+      r = await deps.ia.interpret(text, flows, pending ? pending.dialog : null);
+    } catch (e) {
+      deps.log(`🧠 IA: erro ao entender a mensagem: ${e.message}`);
+      return reply(`❌ A IA não conseguiu responder agora (${e.message}). Use os comandos com /, por exemplo */comandos*.`);
+    }
+    deps.log(`🧠 IA entendeu: ${r.acao}${r.fluxo ? " fluxo " + r.fluxo : ""}${Object.keys(r.valores).length ? " " + JSON.stringify(r.valores) : ""}${r.botao ? ' botão "' + r.botao + '"' : ""} (${r.certeza}, ${(r.ms / 1000).toFixed(1)}s)`);
+
+    const arg = r.fluxo ? ` ${r.fluxo}` : "";
+    switch (r.acao) {
+      case "rodar": {
+        const f = flows[r.fluxo - 1];
+        if (!f.steps.length) return reply(`O fluxo *${f.name}* não tem nenhuma ação.`);
+        const iaCfg = deps.ia.getState().config;
+        talk = { chat, flowId: f.id, valores: r.valores, faltando: r.faltando, confirm: iaCfg.confirm || r.certeza !== "alta", step: null, at: Date.now() };
+        return advanceTalk(reply);
+      }
+      case "listar": return handleCommand("/comandos", reply);
+      case "status": return handleCommand("/status", reply);
+      case "pausar": case "retomar": case "parar": return handleCommand(`/${r.acao}${arg}`, reply);
+      case "print": return handleCommand("/print", reply);
+      case "tela": return handleCommand("/tela", reply);
+      case "ignorar": return handleCommand("/ignorar", reply);
+      case "clicar":
+        if (!r.botao) return reply(`Em qual botão? ${describeDialog(pending.dialog)}`);
+        return clickCommand(r.botao, reply);
+      case "conversa": return reply(r.resposta);
+      default:
+        return reply('🤔 Não entendi o que você quer. Mande */comandos* para ver seus fluxos, ou diga por exemplo "roda o fluxo 1".');
+    }
   }
 
   // Reconecta sozinho ao abrir o app, se já estava conectado antes.
@@ -419,7 +505,7 @@ function createWhatsApp(deps) {
     if (config.enabled && fs.existsSync(path.join(AUTH, "creds.json"))) connect();
   }
 
-  return { getState, connect, disconnect, saveConfig, autoStart, handleCommand, runningChanged, _onDialog: onDialog };
+  return { getState, connect, disconnect, saveConfig, autoStart, handleCommand, handleNatural, runningChanged, _onDialog: onDialog };
 }
 
 module.exports = { createWhatsApp };

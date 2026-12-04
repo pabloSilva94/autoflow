@@ -127,6 +127,29 @@
       </div>
 
       <div class="card">
+        <div class="row between">
+          <h3>🧠 Assistente com IA</h3>
+          <span id="iaStatus" class="wa-status"></span>
+        </div>
+        <p class="ia-intro">Entende mensagens normais, sem "/" (ex.: <i>"emite a nota do cliente João"</i>), e escolhe qual dos seus fluxos rodar.
+          Roda dentro do AutoFlow, no próprio computador: depois de baixar o modelo, funciona sem internet e nada sai do PC.</p>
+        <div id="iaModels" class="ia-models"></div>
+        <div id="iaProgress" class="ia-progress" hidden>
+          <div class="ia-bar"><span id="iaBar"></span></div>
+          <span id="iaProgText"></span>
+          <button id="iaCancel" class="mini">Cancelar</button>
+        </div>
+        <label class="switch"><input type="checkbox" id="iaOn"> Entender as mensagens sem "/" no WhatsApp</label>
+        <label class="switch"><input type="checkbox" id="iaConfirm"> Pedir minha confirmação antes de rodar um fluxo</label>
+        <div class="row gap-sm ia-test">
+          <input id="iaTestText" placeholder='Teste aqui: "roda a nota do cliente João"'>
+          <button id="iaTestBtn">Testar</button>
+        </div>
+        <pre id="iaTestOut" class="wa-help" hidden></pre>
+        <small>Dica: use <b>{{nome}}</b> nas ações do fluxo (ex.: Digitar texto <b>{{cliente}}</b>). A IA preenche com o que você disser, ou pergunta se faltar.</small>
+      </div>
+
+      <div class="card">
         <h3>Comandos</h3>
         <pre class="wa-help">/comandos          lista os seus fluxos, numerados
 /run-comando:1     executa o fluxo 1 e avisa quando terminar

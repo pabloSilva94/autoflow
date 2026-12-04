@@ -1,0 +1,317 @@
+// ---- Assistente com IA local (roda dentro do próprio AutoFlow) ----
+// Usa o node-llama-cpp para rodar um modelo pequeno no próprio PC, sem internet
+// (só o download do modelo, uma vez). A IA NÃO executa nada sozinha: ela só lê a
+// mensagem e diz qual dos fluxos já criados o usuário quer, com quais valores.
+
+const path = require("path");
+const fs = require("fs");
+
+const MODELS = [
+  {
+    id: "leve",
+    name: "Leve (recomendado)",
+    desc: "Rápido, roda em quase qualquer PC. Usa ~2 GB de memória.",
+    file: "qwen2.5-1.5b-instruct-q4_k_m.gguf",
+    url: "https://huggingface.co/Qwen/Qwen2.5-1.5B-Instruct-GGUF/resolve/main/qwen2.5-1.5b-instruct-q4_k_m.gguf",
+    size: 1117320736,
+  },
+  {
+    id: "esperto",
+    name: "Mais esperto",
+    desc: "Entende melhor pedidos complicados, mas é mais lento. Usa ~3,5 GB de memória.",
+    file: "qwen2.5-3b-instruct-q4_k_m.gguf",
+    url: "https://huggingface.co/Qwen/Qwen2.5-3B-Instruct-GGUF/resolve/main/qwen2.5-3b-instruct-q4_k_m.gguf",
+    size: 2104932768,
+  },
+];
+
+const ACOES = ["rodar", "listar", "status", "pausar", "retomar", "parar", "print", "tela", "clicar", "ignorar", "conversa", "nao_entendi"];
+
+const STEP_NAMES = {
+  http: "requisição HTTP", command: "comando", delay: "esperar", write_file: "escrever arquivo",
+  open: "abrir", message: "mostrar mensagem", email: "enviar e-mail", set_var: "variável",
+  if_contains: "condição", web_upload: "enviar arquivo na página", http_upload: "upload HTTP",
+  mouse_click: "clicar", type_text: "digitar", press_keys: "teclas", mouse_pos: "posição do mouse",
+  mouse_scroll: "rolar",
+};
+// Só estes campos entram na descrição para a IA (nunca senhas).
+const KEY_PARAM = { open: "target", type_text: "text", message: "text", http: "url", command: "command", write_file: "path", email: "to", set_var: "name", press_keys: "keys" };
+
+// Valores que o fluxo espera receber: {{nome}} usados nas ações sem um "Variável" antes.
+function flowInputs(flow) {
+  const defined = new Set(["last", "now"]);
+  const inputs = [];
+  for (const st of flow.steps || []) {
+    for (const [k, v] of Object.entries(st.params || {})) {
+      if (k === "password" || typeof v !== "string") continue;
+      for (const m of v.matchAll(/\{\{(\w+)\}\}/g)) {
+        if (!defined.has(m[1]) && !inputs.includes(m[1])) inputs.push(m[1]);
+      }
+    }
+    if (st.type === "set_var" && st.params && st.params.name) defined.add(st.params.name);
+  }
+  return inputs;
+}
+
+function describeFlow(flow, n) {
+  const steps = (flow.steps || []).slice(0, 8).map((st) => {
+    const name = st.title || STEP_NAMES[st.type] || st.type;
+    const key = KEY_PARAM[st.type];
+    const val = key && st.params && st.params[key] ? String(st.params[key]).replace(/\s+/g, " ").slice(0, 40) : "";
+    return val ? `${name} "${val}"` : name;
+  });
+  const more = (flow.steps || []).length > 8 ? ", ..." : "";
+  const inputs = flowInputs(flow);
+  return `${n}. ${flow.name} — ações: ${steps.join(", ") || "nenhuma"}${more}` +
+    (inputs.length ? ` — precisa dos valores: ${inputs.join(", ")}` : "");
+}
+
+const SYSTEM = (flowsText, extra) => `Você é o assistente do AutoFlow, um robô que executa fluxos de automação no computador.
+O usuário manda mensagens pelo WhatsApp. Descubra o que ele quer e responda SOMENTE com o JSON pedido.
+
+Fluxos que existem (número. nome — ações):
+${flowsText || "(nenhum fluxo criado)"}
+
+Ações possíveis no campo "acao":
+- "rodar": executar um fluxo. "fluxo" = número do fluxo. Em "valores", coloque os valores que o fluxo precisa e que o usuário disse.
+- "listar": o usuário quer saber quais fluxos/comandos existem ou o que o robô sabe fazer.
+- "status": quer saber o que está rodando agora.
+- "pausar", "retomar", "parar": controlar um fluxo em execução ("fluxo" = número, ou 0 para todos).
+- "print": quer ver a tela do computador.
+- "tela": quer saber se tem alguma mensagem/janela aberta na tela.
+- "clicar": clicar em um botão da mensagem que está na tela. Coloque o nome do botão em "botao".
+- "ignorar": ignorar a mensagem que está na tela e continuar.
+- "conversa": cumprimento ou pergunta geral. Escreva uma resposta curta em "resposta".
+- "nao_entendi": o pedido não combina com nenhum fluxo nem ação. Nunca invente um fluxo.
+${extra || ""}
+Use "fluxo": 0 quando não for sobre um fluxo específico. "certeza" é "alta" quando o pedido combina claramente com o nome ou as ações do fluxo, senão "baixa".
+Exemplos:
+"roda o 2" → {"acao":"rodar","fluxo":2,"valores":[],"botao":"","resposta":"","certeza":"alta"}
+"o que você sabe fazer?" → {"acao":"listar","fluxo":0,"valores":[],"botao":"","resposta":"","certeza":"alta"}
+"oi, tudo bem?" → {"acao":"conversa","fluxo":0,"valores":[],"botao":"","resposta":"Oi! Tudo certo por aqui. Quer que eu rode algum fluxo?","certeza":"alta"}
+"para tudo" → {"acao":"parar","fluxo":0,"valores":[],"botao":"","resposta":"","certeza":"alta"}`;
+
+const SCHEMA = {
+  type: "object",
+  properties: {
+    acao: { enum: ACOES },
+    fluxo: { type: "integer" },
+    valores: {
+      type: "array",
+      items: { type: "object", properties: { nome: { type: "string", maxLength: 40 }, valor: { type: "string", maxLength: 200 } } },
+      maxItems: 8,
+    },
+    botao: { type: "string", maxLength: 60 },
+    resposta: { type: "string", maxLength: 400 },
+    certeza: { enum: ["alta", "baixa"] },
+  },
+};
+
+function createIA(deps) {
+  // deps: { userData, log, send }
+  const CONFIG = path.join(deps.userData, "ia.json");
+  const DIR = path.join(deps.userData, "ia-modelos");
+
+  let config = { enabled: false, confirm: true, model: "leve" };
+  try { config = { ...config, ...JSON.parse(fs.readFileSync(CONFIG, "utf8")) }; } catch {}
+
+  let lib = null;        // módulo node-llama-cpp
+  let llama = null;
+  let loaded = null;     // { id, model, context, sequence, grammar }
+  let loading = null;    // Promise do carregamento
+  let status = "off";    // off | baixando | carregando | pronta | erro
+  let error = null;
+  let download = null;   // { id, downloader, done, total }
+  let queue = Promise.resolve();
+
+  const modelPath = (m) => path.join(DIR, m.file);
+  const installed = (m) => fs.existsSync(modelPath(m));
+  const current = () => MODELS.find((m) => m.id === config.model) || MODELS[0];
+
+  function getState() {
+    return {
+      status, error, config,
+      gpu: llama ? llama.gpu || "cpu" : null,
+      download: download ? { id: download.id, done: download.done, total: download.total } : null,
+      models: MODELS.map((m) => ({ id: m.id, name: m.name, desc: m.desc, size: m.size, installed: installed(m) })),
+    };
+  }
+  const push = () => deps.send("ia:state", getState());
+  const setStatus = (s, err = null) => { status = s; error = err; push(); };
+
+  function saveConfig(next) {
+    const model = MODELS.some((m) => m.id === next.model) ? next.model : config.model;
+    if (model !== config.model) unload();
+    config = { enabled: !!next.enabled, confirm: next.confirm !== false, model };
+    fs.mkdirSync(path.dirname(CONFIG), { recursive: true });
+    fs.writeFileSync(CONFIG, JSON.stringify(config, null, 2));
+    if (status !== "baixando") setStatus(loaded ? "pronta" : "off");
+    return getState();
+  }
+
+  async function getLib() {
+    if (!lib) lib = await import("node-llama-cpp");
+    return lib;
+  }
+
+  // ---- Download do modelo (uma vez, dentro do app) ----
+  async function startDownload(id) {
+    const m = MODELS.find((x) => x.id === id);
+    if (!m) throw new Error("modelo desconhecido");
+    if (download) return getState();
+    if (installed(m)) return getState();
+    const { createModelDownloader } = await getLib();
+    fs.mkdirSync(DIR, { recursive: true });
+    download = { id, downloader: null, done: 0, total: m.size };
+    setStatus("baixando");
+    deps.log(`🧠 IA: baixando o modelo "${m.name}" (${(m.size / 1e9).toFixed(1)} GB)...`);
+    let lastPush = 0;
+    try {
+      download.downloader = await createModelDownloader({
+        modelUri: m.url, dirPath: DIR, fileName: m.file, skipExisting: true, deleteTempFileOnCancel: false,
+        onProgress: ({ totalSize, downloadedSize }) => {
+          if (!download) return;
+          download.done = downloadedSize;
+          download.total = totalSize || m.size;
+          if (Date.now() - lastPush > 500) { lastPush = Date.now(); push(); }
+        },
+      });
+      await download.downloader.download();
+      deps.log(`🧠 IA: modelo "${m.name}" baixado`);
+      download = null;
+      if (config.model !== id) saveConfig({ ...config, model: id });
+      setStatus("off");
+      if (config.enabled) ensureLoaded().catch(() => {});
+    } catch (e) {
+      const canceled = download && download.canceled;
+      download = null;
+      if (canceled) { deps.log("🧠 IA: download cancelado"); setStatus("off"); }
+      else { deps.log(`🧠 IA: erro no download: ${e.message}`); setStatus("erro", `Erro no download: ${e.message}`); }
+    }
+    return getState();
+  }
+
+  async function cancelDownload() {
+    if (download && download.downloader) {
+      download.canceled = true;
+      await download.downloader.cancel({ deleteTempFile: false }).catch(() => {});
+    }
+    return getState();
+  }
+
+  async function removeModel(id) {
+    const m = MODELS.find((x) => x.id === id);
+    if (!m) return getState();
+    if (loaded && loaded.id === id) await unload();
+    try { fs.rmSync(modelPath(m), { force: true }); } catch (e) { deps.log(`🧠 IA: não consegui apagar o modelo: ${e.message}`); }
+    setStatus("off");
+    return getState();
+  }
+
+  // ---- Carregar o modelo na memória ----
+  async function unload() {
+    const l = loaded;
+    loaded = null;
+    if (l) { try { await l.context.dispose(); await l.model.dispose(); } catch {} }
+  }
+
+  function ensureLoaded() {
+    const m = current();
+    if (loaded && loaded.id === m.id) return Promise.resolve(loaded);
+    if (loading) return loading;
+    if (!installed(m)) return Promise.reject(new Error(`o modelo "${m.name}" ainda não foi baixado`));
+    loading = (async () => {
+      setStatus("carregando");
+      const t0 = Date.now();
+      try {
+        const { getLlama } = await getLib();
+        if (!llama) llama = await getLlama({ gpu: "auto" });
+        await unload();
+        const model = await llama.loadModel({ modelPath: modelPath(m) });
+        const context = await model.createContext({ contextSize: 4096 });
+        const grammar = await llama.createGrammarForJsonSchema(SCHEMA);
+        loaded = { id: m.id, model, context, sequence: context.getSequence(), grammar };
+        deps.log(`🧠 IA pronta (${m.name}, ${llama.gpu ? "placa de vídeo: " + llama.gpu : "processador"}) em ${((Date.now() - t0) / 1000).toFixed(1)}s`);
+        setStatus("pronta");
+        return loaded;
+      } catch (e) {
+        deps.log(`🧠 IA: não consegui carregar o modelo: ${e.message}`);
+        setStatus("erro", `Não consegui carregar o modelo: ${e.message}`);
+        throw e;
+      } finally {
+        loading = null;
+      }
+    })();
+    return loading;
+  }
+
+  // ---- Entender uma mensagem ----
+  // flows: lista de fluxos; dialog: mensagem pendente na tela (ou null).
+  // Devolve { acao, fluxo (índice 1..n ou 0), valores: {nome: valor}, faltando: [nomes], botao, resposta, certeza, ms }
+  function interpret(text, flows, dialog) {
+    const job = queue.then(() => doInterpret(text, flows, dialog));
+    queue = job.catch(() => {});
+    return job;
+  }
+
+  async function doInterpret(text, flows, dialog) {
+    const l = await ensureLoaded();
+    const { LlamaChatSession } = await getLib();
+    const t0 = Date.now();
+    const flowsText = flows.map((f, i) => describeFlow(f, i + 1)).join("\n");
+    const extra = dialog
+      ? `\nAgora há uma mensagem aberta na tela: "${dialog.title || ""} ${dialog.text || ""}" com os botões: ${dialog.buttons.map((b) => b.name).join(", ")}.\n`
+      : "\nAgora não há nenhuma mensagem aberta na tela (não use \"clicar\" nem \"ignorar\").\n";
+    await l.sequence.clearHistory();
+    const session = new LlamaChatSession({ contextSequence: l.sequence, systemPrompt: SYSTEM(flowsText, extra), autoDisposeSequence: false });
+    let raw;
+    try {
+      raw = await session.prompt(text.slice(0, 500), { grammar: l.grammar, temperature: 0, maxTokens: 250 });
+    } finally {
+      session.dispose({ disposeSequence: false });
+    }
+    let r;
+    try { r = l.grammar.parse(raw); } catch { r = { acao: "nao_entendi" }; }
+    return normalize(r, flows, dialog, Date.now() - t0);
+  }
+
+  // Confere a resposta da IA contra o que existe de verdade.
+  function normalize(r, flows, dialog, ms) {
+    const out = {
+      acao: ACOES.includes(r.acao) ? r.acao : "nao_entendi",
+      fluxo: Number.isInteger(r.fluxo) ? r.fluxo : 0,
+      valores: {},
+      faltando: [],
+      botao: String(r.botao || "").trim(),
+      resposta: String(r.resposta || "").trim(),
+      certeza: r.certeza === "alta" ? "alta" : "baixa",
+      ms,
+    };
+    const flow = out.fluxo >= 1 && out.fluxo <= flows.length ? flows[out.fluxo - 1] : null;
+    if (!flow) out.fluxo = 0;
+    if (out.acao === "rodar") {
+      if (!flow) { out.acao = "nao_entendi"; return out; }
+      const inputs = flowInputs(flow);
+      for (const v of Array.isArray(r.valores) ? r.valores : []) {
+        const nome = inputs.find((i) => i.toLowerCase() === String(v.nome || "").toLowerCase().trim());
+        const valor = String(v.valor || "").trim();
+        if (nome && valor && !valor.includes("{{")) out.valores[nome] = valor;
+      }
+      out.faltando = inputs.filter((i) => !(i in out.valores));
+    }
+    if ((out.acao === "clicar" || out.acao === "ignorar") && !dialog) out.acao = "nao_entendi";
+    if (out.acao === "conversa" && !out.resposta) out.acao = "nao_entendi";
+    return out;
+  }
+
+  // Ao abrir o app: já deixa a IA carregada se estiver ligada e baixada.
+  function autoStart() {
+    if (config.enabled && installed(current())) ensureLoaded().catch(() => {});
+  }
+
+  function isReady() { return config.enabled && installed(current()); }
+
+  return { getState, saveConfig, startDownload, cancelDownload, removeModel, interpret, autoStart, isReady, ensureLoaded };
+}
+
+module.exports = { createIA, flowInputs, describeFlow, MODELS };

@@ -931,6 +931,98 @@ $('waWatch').onchange = async () => {
 };
 window.api.onWaState(renderWa);
 
+// ---------- Assistente com IA ----------
+const IA_LABEL = { off: 'Desligada', baixando: 'Baixando modelo...', carregando: 'Carregando...', pronta: 'Pronta', erro: 'Erro' };
+const gb = (n) => (n / 1e9).toFixed(2).replace('.', ',') + ' GB';
+let iaState = null;
+function renderIa(s) {
+  if (!s) return;
+  iaState = s;
+  const cur = s.models.find((m) => m.id === s.config.model) || s.models[0];
+  let label = IA_LABEL[s.status] || s.status;
+  if (s.status === 'off') label = !cur.installed ? 'Modelo não baixado' : s.config.enabled ? 'Carrega na primeira mensagem' : 'Desligada';
+  if (s.status === 'pronta' && s.gpu) label += s.gpu === 'cpu' || s.gpu === false ? ' (processador)' : ` (placa de vídeo: ${s.gpu})`;
+  $('iaStatus').textContent = label;
+  $('iaStatus').dataset.status = s.status === 'pronta' ? 'connected' : s.status === 'erro' ? 'error' : ['baixando', 'carregando'].includes(s.status) ? 'connecting' : 'off';
+  $('iaStatus').title = s.error || '';
+  const busy = !!s.download;
+  $('iaModels').innerHTML = s.models.map((m) => `
+    <label class="ia-model${m.id === s.config.model ? ' sel' : ''}">
+      <input type="radio" name="iaModel" value="${m.id}" ${m.id === s.config.model ? 'checked' : ''} ${busy ? 'disabled' : ''}>
+      <span class="ia-model-info"><b>${esc(m.name)}</b> <span class="muted">${gb(m.size)}</span><br><small>${esc(m.desc)}</small></span>
+      ${m.installed
+        ? `<span class="ia-ok">✓ Baixado</span><button class="mini" data-ia-remove="${m.id}" ${busy ? 'disabled' : ''}>Apagar</button>`
+        : `<button class="mini primary" data-ia-download="${m.id}" ${busy ? 'disabled' : ''}>Baixar</button>`}
+    </label>`).join('');
+  $('iaProgress').hidden = !busy;
+  if (busy) {
+    const pct = s.download.total ? Math.min(100, (s.download.done / s.download.total) * 100) : 0;
+    $('iaBar').style.width = pct.toFixed(1) + '%';
+    $('iaProgText').textContent = `${pct.toFixed(0)}%  ${gb(s.download.done)} de ${gb(s.download.total)}`;
+  }
+  $('iaOn').checked = s.config.enabled;
+  $('iaConfirm').checked = s.config.confirm;
+  $('iaOn').disabled = !cur.installed;
+  $('iaTestBtn').disabled = !cur.installed || busy;
+}
+$('iaModels').addEventListener('click', async (e) => {
+  const dl = e.target.closest('[data-ia-download]');
+  const rm = e.target.closest('[data-ia-remove]');
+  if (dl) {
+    e.preventDefault();
+    const m = iaState.models.find((x) => x.id === dl.dataset.iaDownload);
+    if (!confirm(`Baixar o modelo "${m.name}" (${gb(m.size)})?\n\nO download é feito uma vez só, direto do Hugging Face. Depois a IA funciona sem internet.`)) return;
+    renderIa(await window.api.iaDownload(m.id));
+  } else if (rm) {
+    e.preventDefault();
+    if (!confirm('Apagar este modelo do computador? Para usar de novo será preciso baixar outra vez.')) return;
+    renderIa(await window.api.iaRemove(rm.dataset.iaRemove));
+  }
+});
+$('iaModels').addEventListener('change', async (e) => {
+  if (e.target.name !== 'iaModel') return;
+  renderIa(await window.api.iaConfig({ ...iaState.config, model: e.target.value }));
+});
+$('iaCancel').onclick = async () => renderIa(await window.api.iaCancel());
+$('iaOn').onchange = async () => renderIa(await window.api.iaConfig({ ...iaState.config, enabled: $('iaOn').checked }));
+$('iaConfirm').onchange = async () => renderIa(await window.api.iaConfig({ ...iaState.config, confirm: $('iaConfirm').checked }));
+function explainIa(r) {
+  const f = r.fluxo ? flows[r.fluxo - 1] : null;
+  const fname = f ? `"${f.name}"` : '';
+  const vals = Object.entries(r.valores || {}).map(([k, v]) => `${k} = ${v}`).join(', ');
+  const what = {
+    rodar: `Rodaria o fluxo ${r.fluxo}. ${fname}${vals ? ` com ${vals}` : ''}` + (r.faltando.length ? `\nPerguntaria: ${r.faltando.join(', ')}` : ''),
+    listar: 'Listaria os seus fluxos (/comandos)',
+    status: 'Mostraria o que está rodando (/status)',
+    pausar: `Pausaria ${f ? fname : 'os fluxos em execução'}`,
+    retomar: `Retomaria ${f ? fname : 'os fluxos pausados'}`,
+    parar: `Pararia ${f ? fname : 'os fluxos em execução'}`,
+    print: 'Mandaria um print da tela (/print)',
+    tela: 'Procuraria mensagens abertas na tela (/tela)',
+    clicar: `Clicaria no botão "${r.botao}"`,
+    ignorar: 'Ignoraria a mensagem da tela',
+    conversa: `Responderia: ${r.resposta}`,
+    nao_entendi: 'Não entendeu: responderia pedindo para usar /comandos',
+  }[r.acao] || r.acao;
+  return `${what}\n\nCerteza: ${r.certeza}  ·  ${(r.ms / 1000).toFixed(1)}s`;
+}
+async function testIa() {
+  const text = $('iaTestText').value.trim();
+  if (!text) return;
+  $('iaTestOut').hidden = false;
+  $('iaTestOut').textContent = 'Pensando...';
+  $('iaTestBtn').disabled = true;
+  try {
+    const res = await window.api.iaTest(text);
+    $('iaTestOut').textContent = res.ok ? explainIa(res.r) : 'Erro: ' + res.error;
+  } finally {
+    $('iaTestBtn').disabled = false;
+  }
+}
+$('iaTestBtn').onclick = testIa;
+$('iaTestText').addEventListener('keydown', (e) => { if (e.key === 'Enter') testIa(); });
+window.api.onIaState(renderIa);
+
 window.api.onLog((msg) => {
   const el = $('log');
   el.textContent += msg + '\n';
@@ -947,6 +1039,7 @@ $('autostart').onchange = () => window.api.setAutostart($('autostart').checked);
   $('autostart').checked = await window.api.getAutostart();
   for (const s of (await window.api.getRunStates()) || []) runStates.set(s.id, s);
   renderWa(await window.api.waGet());
+  renderIa(await window.api.iaGet());
   if (flows.length) { cur = 0; ensureStepCoords(flows[cur]); if (folderById(flows[cur].folderId)) selFolder = flows[cur].folderId; }
   renderAll();
 })();

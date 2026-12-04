@@ -772,3 +772,19 @@ button.mini:hover:not(:disabled) {
 .wa-warn { color: #c9a227; }
 .wa-help { margin: 0; white-space: pre-wrap; font-size: 13px; color: #c7cbd6; }
 #waAllowed { width: 100%; resize: vertical; font-family: Consolas, monospace; }
+
+/* Assistente com IA */
+.ia-intro { margin: 6px 0 10px; color: #c7cbd6; line-height: 1.5; }
+.ia-models { display: flex; flex-direction: column; gap: 8px; margin-bottom: 10px; }
+.ia-model { display: flex; align-items: center; gap: 10px; padding: 10px 12px; border: 1px solid #2a2f3d; border-radius: 8px; cursor: pointer; }
+.ia-model.sel { border-color: #4f7cff; background: rgba(79, 124, 255, 0.08); }
+.ia-model input[type="radio"] { width: auto; margin: 0; }
+.ia-model-info { flex: 1; line-height: 1.4; }
+.ia-model-info .muted { color: #9aa3b5; font-size: 12px; }
+.ia-ok { color: #25d366; font-size: 13px; }
+.ia-progress { display: flex; align-items: center; gap: 10px; margin-bottom: 10px; font-size: 13px; color: #c7cbd6; }
+.ia-bar { flex: 1; height: 8px; background: #2a2f3d; border-radius: 4px; overflow: hidden; }
+.ia-bar span { display: block; height: 100%; width: 0; background: #4f7cff; transition: width 0.4s; }
+.ia-test { margin: 10px 0 6px; }
+.ia-test input { flex: 1; }
+.wa-status[data-status="error"] { color: #ef5350; }

@@ -15,6 +15,7 @@ const { exec, spawn } = require("child_process");
 const nodemailer = require("nodemailer");
 const { pathToFileURL } = require("url");
 const { createWhatsApp } = require("./whatsapp");
+const { createIA } = require("./ia");
 
 const DATA = () => path.join(app.getPath("userData"), "flows.json");
 const FOLDERS = () => path.join(app.getPath("userData"), "folders.json");
@@ -26,6 +27,7 @@ const running = new Set();
 const controls = new Map(); // id do fluxo -> { paused, stopped, child, wake }
 let statusOverlay = null;
 let wa = null;
+let ia = null;
 
 const load = () => {
   try {
@@ -390,7 +392,8 @@ function hideStatusOverlay() {
   }
 }
 
-async function runFlow(flow) {
+// vars: valores iniciais para {{nome}} (ex.: vindos de um pedido no WhatsApp).
+async function runFlow(flow, vars = {}) {
   if (running.has(flow.id)) {
     log(`'${flow.name}' já está em execução, ignorado`);
     return { status: "busy" };
@@ -403,7 +406,7 @@ async function runFlow(flow) {
   sendRunState(flow.id);
   log(`▶ Iniciando '${flow.name}'`);
   refreshStatusOverlay();
-  const ctx = { last: "", ctl };
+  const ctx = { ...vars, last: "", ctl };
   try {
     for (let i = 0; i < flow.steps.length; i++) {
       const st = flow.steps[i];
@@ -732,10 +735,13 @@ if (!app.requestSingleInstanceLock()) {
     Menu.setApplicationMenu(null);
     load();
     createWindow();
+    const sendUi = (ch, data) => { if (win && !win.isDestroyed()) win.webContents.send(ch, data); };
+    ia = createIA({ userData: app.getPath("userData"), log, send: sendUi });
     wa = createWhatsApp({
+      ia,
       userData: app.getPath("userData"),
       log,
-      send: (ch, data) => { if (win && !win.isDestroyed()) win.webContents.send(ch, data); },
+      send: sendUi,
       getFlows: () => flows,
       runFlow,
       pauseRun,
@@ -747,6 +753,7 @@ if (!app.requestSingleInstanceLock()) {
       log("AutoFlow iniciado. Mantenha o programa aberto para os agendamentos rodarem.");
       setupAutoUpdater();
       wa.autoStart();
+      ia.autoStart();
     });
   });
   app.on("window-all-closed", () => app.quit());
@@ -765,6 +772,15 @@ ipcMain.handle("wa:get", () => wa.getState());
 ipcMain.handle("wa:connect", () => wa.connect());
 ipcMain.handle("wa:disconnect", (_, logout) => wa.disconnect(!!logout));
 ipcMain.handle("wa:config", (_, c) => wa.saveConfig(c || {}));
+ipcMain.handle("ia:get", () => ia.getState());
+ipcMain.handle("ia:config", (_, c) => ia.saveConfig(c || {}));
+ipcMain.handle("ia:download", (_, id) => { ia.startDownload(id).catch(() => {}); return ia.getState(); });
+ipcMain.handle("ia:cancel", () => ia.cancelDownload());
+ipcMain.handle("ia:remove", (_, id) => ia.removeModel(id));
+ipcMain.handle("ia:test", async (_, text) => {
+  try { return { ok: true, r: await ia.interpret(String(text || ""), flows, null) }; }
+  catch (e) { return { ok: false, error: e.message }; }
+});
 ipcMain.handle("flow:pause", (_, id, pause) => pauseRun(id, !!pause));
 ipcMain.handle("flow:stop", (_, id) => stopRun(id));
 ipcMain.handle("flow:states", () => [...controls.entries()].map(([id, c]) => ({ id, state: c.paused ? "paused" : "running", step: c.step })));
