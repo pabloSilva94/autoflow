@@ -1,6 +1,6 @@
 {
   "name": "autoflow",
-  "version": "1.0.7",
+  "version": "1.0.8",
   "description": "AutoFlow - automacao de fluxos para Windows",
   "main": "main.js",
   "author": "AutoFlow",
