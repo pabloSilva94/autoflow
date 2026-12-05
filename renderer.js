@@ -218,6 +218,21 @@ async function chatSend(text) {
   }
 }
 window.api.onChatMsg(chatAdd);
+// 📎 Anexar .txt (cadastro em lote)
+$('chatAttach').onclick = async () => {
+  const f = await window.api.chatPick();
+  if (!f) return;
+  chatAdd({ from: 'me', text: '📎 ' + f.name });
+  chatWaiting++;
+  chatTyping();
+  chatScroll();
+  try { await window.api.chatFile(f.path); }
+  catch (e) { chatAdd({ from: 'bot', text: '❌ ' + e.message }); }
+  finally {
+    chatWaiting--;
+    if (!chatWaiting) $('chatLog').querySelector('.chat-typing')?.remove();
+  }
+};
 $('chatSend').onclick = () => chatSend($('chatText').value);
 $('chatText').onkeydown = (e) => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); chatSend($('chatText').value); } };
 $('chatClear').onclick = () => { $('chatLog').innerHTML = ''; };

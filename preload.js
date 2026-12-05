@@ -29,6 +29,8 @@ contextBridge.exposeInMainWorld('api', {
   catalogReload: () => ipcRenderer.invoke('catalog:reload'),
   catalogRemove: () => ipcRenderer.invoke('catalog:remove'),
   chatOpen: (file) => ipcRenderer.invoke('chat:open', file),
+  chatPick: () => ipcRenderer.invoke('chat:pick'),
+  chatFile: (file) => ipcRenderer.invoke('chat:file', file),
   onChatMsg: (cb) => ipcRenderer.on('chat:msg', (_, m) => cb(m)),
   getAutostart: () => ipcRenderer.invoke('auto:get'),
   setAutostart: (v) => ipcRenderer.invoke('auto:set', v),

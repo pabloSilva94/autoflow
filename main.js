@@ -888,13 +888,33 @@ ipcMain.handle("chat:send", async (_, raw) => {
     else {
       const st = ia.getState();
       const model = st.models.find((m) => m.id === st.config.model);
-      if (!model || !model.installed) {
+      if ((!model || !model.installed) && !wa.loteActive("local")) {
         await reply("🧠 A IA ainda não está baixada. Na aba *WhatsApp*, no quadro *Assistente com IA*, clique em *Baixar*.\n\nEnquanto isso, os comandos com / já funcionam aqui: */comandos*, */status*, */print*...");
       } else {
         reply.beforeIA = async () => { if (ia.getState().status !== "pronta") await reply("⏳ Carregando a IA (só na primeira mensagem, alguns segundos)..."); };
         await wa.handleNatural(text, reply, "local");
       }
     }
+  } catch (e) {
+    await reply(`❌ ${e.message}`);
+  }
+  return true;
+});
+// 📎 Anexar um .txt no chat (cadastro em lote). Abre na pasta do chat, onde fica o modelo que o assistente mandou.
+ipcMain.handle("chat:pick", async () => {
+  const r = await dialog.showOpenDialog(win, { title: "Arquivo .txt com os produtos", defaultPath: CHAT_DIR(), properties: ["openFile"], filters: [{ name: "Texto", extensions: ["txt", "csv"] }] });
+  return r.canceled || !r.filePaths.length ? null : { path: r.filePaths[0], name: path.basename(r.filePaths[0]) };
+});
+ipcMain.handle("chat:file", async (_, file) => {
+  const f = String(file || "");
+  if (!wa || !/\.(txt|csv)$/i.test(f)) return false;
+  const reply = async (t, media) => { if (win && !win.isDestroyed()) win.webContents.send("chat:msg", chatMsg(t, media)); };
+  reply.chat = "local";
+  log(`💬 Chat: 📎 ${path.basename(f)}`);
+  try {
+    if (fs.statSync(f).size > 2 * 1024 * 1024) return reply("📋 Arquivo grande demais para cadastro em lote (máximo 2 MB)."), true;
+    const ok = await wa.handleFile({ name: path.basename(f), data: fs.readFileSync(f) }, reply, "local");
+    if (!ok) await reply("Só sei ler arquivos .txt aqui (cadastro em lote).");
   } catch (e) {
     await reply(`❌ ${e.message}`);
   }

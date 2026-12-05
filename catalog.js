@@ -175,11 +175,13 @@ function createCatalog({ userData, log = () => {} }) {
   }
 
   // Próximo código: o maior do grupo + 1, pulando os que já existem em outro grupo.
-  function nextCode(groupText) {
+  // reserved: códigos já separados para outros produtos do mesmo lote (ainda não cadastrados).
+  function nextCode(groupText, reserved) {
     const g = findGroup(groupText);
     if (!g) return null;
     const codes = itemsOf(g).map((p) => p.code).filter((c) => c > 0 && c < 99999);
     const used = usedCodes();
+    for (const c of reserved || []) used.add(c);
     // Último código do grupo, ignorando um código solto muito maior que os outros
     // (ex.: "Taxa pedido mínimo 99Food" 10099 no meio dos vinhos 67..73).
     codes.sort((a, b) => a - b);
@@ -193,13 +195,14 @@ function createCatalog({ userData, log = () => {} }) {
 
   // Primeiro código livre do grupo: o menor buraco na faixa de códigos do grupo
   // (que não exista em nenhum grupo). Sem buraco, usa o próximo depois do último.
-  function freeCode(groupText) {
-    const nc = nextCode(groupText);
+  function freeCode(groupText, reserved) {
+    const nc = nextCode(groupText, reserved);
     if (!nc) return null;
     const g = findGroup(groupText);
     const codes = itemsOf(g).map((p) => p.code).filter((c) => c > 0 && c < 99999).sort((a, b) => a - b);
     while (codes.length > 1 && codes[codes.length - 1] > codes[codes.length - 2] * 3 + 100) codes.pop();
     const used = usedCodes();
+    for (const c of reserved || []) used.add(c);
     if (codes.length) for (let c = codes[0] + 1; c < codes[codes.length - 1]; c++) if (!used.has(c)) return { group: nc.group, code: c, last: nc.last, gap: true };
     return { ...nc, gap: false };
   }

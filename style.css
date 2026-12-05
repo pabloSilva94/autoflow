@@ -832,6 +832,8 @@ button.mini:hover:not(:disabled) {
 .chip-mini:hover { border-color: #4c6fff; color: #fff; }
 .chat-input { display: flex; gap: 8px; align-items: stretch; }
 .chat-input textarea { flex: 1; resize: none; }
+.chat-attach { padding: 0 12px; font-size: 18px; background: #1d2230; border: 1px solid #333b50; border-radius: 6px; cursor: pointer; }
+.chat-attach:hover { border-color: #5a6a95; }
 
 /* Catálogo de produtos */
 .cat-info { font-size: 12px; color: #c7cbd6; line-height: 1.5; margin-bottom: 8px; word-break: break-all; }

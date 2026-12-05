@@ -11,6 +11,7 @@ const QRCode = require("qrcode");
 const screen = require("./screen");
 const files = require("./files");
 const { flowInputs } = require("./ia");
+const Lote = require("./lote");
 
 // Perguntas que o fluxo define para cada {{variável}} (texto e opções), usadas
 // quando a IA conversa para pegar os valores antes de rodar.
@@ -187,6 +188,12 @@ function createWhatsApp(deps) {
     return (m.conversation || (m.extendedTextMessage && m.extendedTextMessage.text) || "").trim();
   };
 
+  // Documento anexado (com ou sem legenda).
+  const docOf = (msg) => {
+    const m = msg.message || {};
+    return m.documentMessage || (m.documentWithCaptionMessage && m.documentWithCaptionMessage.message && m.documentWithCaptionMessage.message.documentMessage) || null;
+  };
+
   function isSelfChat(current, jid) {
     const { jidNormalizedUser } = lib;
     const mine = [current.user && current.user.id, current.user && current.user.lid]
@@ -213,7 +220,9 @@ function createWhatsApp(deps) {
 
       const text = textOf(msg);
       const isCmd = text.startsWith("/");
-      if (!text || (!isCmd && !(deps.ia && deps.ia.isReady()))) continue;
+      const doc = docOf(msg); // arquivo .txt (cadastro em lote): não depende da IA
+      // Sem a IA, só comandos e as respostas de um cadastro em lote (sim / parar).
+      if (!doc && (!text || (!isCmd && !(deps.ia && deps.ia.isReady()) && !loteActive(key.remoteJid || "")))) continue;
       // Ignora o histórico antigo que chega ao conectar.
       const ts = Number(msg.messageTimestamp || 0) * 1000;
       if (ts && ts < connectedAt - 10000) continue;
@@ -235,10 +244,22 @@ function createWhatsApp(deps) {
         if (!key.fromMe && isCmd) deps.log(`📱 WhatsApp: comando de ${who} ignorado (número não autorizado)`);
         continue;
       }
-      deps.log(`📱 WhatsApp (${who}): ${text}`);
+      deps.log(`📱 WhatsApp (${who}): ${doc ? `📎 ${doc.fileName || "arquivo"}` : text}`);
       if (config.lastJid !== jid) saveConfig({ ...config, lastJid: jid });
       const reply = (t, media) => send(current, jid, t, media);
       reply.chat = jid;
+      if (doc) {
+        if (!/\.(txt|csv)$/i.test(doc.fileName || "") && !/^text\//.test(doc.mimetype || "")) continue;
+        if ((Number(doc.fileLength) || 0) > 2 * 1024 * 1024) { await reply("📋 Arquivo grande demais para cadastro em lote (máximo 2 MB)."); continue; }
+        try {
+          const data = await lib.downloadMediaMessage(msg, "buffer", {});
+          await handleFile({ name: doc.fileName || "arquivo.txt", mimetype: doc.mimetype, data }, reply, jid);
+        } catch (e) {
+          deps.log(`WhatsApp: não consegui baixar o arquivo: ${e.message}`);
+          await reply(`❌ Não consegui baixar o arquivo: ${e.message}`);
+        }
+        continue;
+      }
       if (isCmd) await handleCommand(text, reply);
       else await handleNatural(text, reply, jid);
     }
@@ -367,6 +388,7 @@ function createWhatsApp(deps) {
     "/grupos — grupos do catálogo de produtos",
     "/produto coca — procura o produto (código e preço)",
     "/codigo xis — próximo código livre do grupo",
+    "/lote — cadastrar vários produtos com um arquivo .txt",
   ].join("\n");
   const helpText = () => HELP + (deps.ia && deps.ia.isReady() ? "\n\n🧠 Você também pode pedir com suas palavras, ex.: \"roda a nota do cliente João\"." : "");
 
@@ -384,6 +406,8 @@ function createWhatsApp(deps) {
     if (/^\/clicar\s*$/i.test(text)) return reply("Diga qual botão: /clicar 1");
     const pdf = text.match(/^\/(?:pdf|arquivo)\b\s*[: ]?\s*(.*)$/i);
     if (pdf) return pdfCommand(pdf[1], reply, chatOf(reply));
+    const loteCmd = text.match(/^\/lote\b\s*[: ]?\s*(\d*)\s*$/i);
+    if (loteCmd) return loteRequest(loteCmd[1], reply, chatOf(reply));
     const catCmd = text.match(/^\/(grupos|produto|codigo|código)\b\s*[: ]?\s*(.*)$/i);
     if (catCmd) {
       if (!cat()) return reply("📦 Nenhum catálogo de produtos importado. Importe o relatório na aba *WhatsApp*, quadro *Catálogo de produtos*.");
@@ -636,6 +660,241 @@ function createWhatsApp(deps) {
     return reply(`❌ *${f.name}* deu erro no passo ${r.step}: ${r.message}`);
   }
 
+  // ---- Cadastro em lote: um .txt com uma linha por produto ----
+  // 1) a pessoa pede ("cadastrar vários produtos" ou /lote) e recebe o modelo .txt;
+  // 2) manda o arquivo preenchido; 3) confere o resumo e responde "sim";
+  // 4) o robô roda o fluxo uma vez por produto, um depois do outro.
+  let lote = null; // { chat, flowId, step: "fluxo"|"arquivo"|"confirmar"|"rodando", items, opcoes, at, stop, done }
+  const LOTE_VERB = /\b(cadastr\w*|criar?|crie|adicion\w*|inclu\w*|importar?|subir|lancar)\b/;
+  const LOTE_QTD = /\b(varios|varias|muitos|muitas|lote|em massa|de uma vez|planilha|txt|arquivo|lista)\b/;
+  const PRICE_VAR = /^(preco|valor|price)$/i;
+  const STOP_LOTE = /^(parar?|pare|cancela|cancelar|chega|stop)[\s!.]*$/i;
+  // Fluxos que servem para lote: têm uma pergunta "Escolher um grupo do catálogo" ou código automático.
+  const loteFlows = () => deps.getFlows().filter((f) => f.steps.length && flowInputs(f).some((k) => askOf(f, k).fonte === "grupos" || AUTO_FONTES.has(askOf(f, k).fonte)));
+  const isAutoVar = (f, k) => !!cat() && AUTO_FONTES.has(askOf(f, k).fonte);
+  const loteCols = (f) => flowInputs(f).filter((k) => !isAutoVar(f, k));
+  const slug = (s) => normTxt(s).replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || "fluxo";
+
+  // Produto criado com código automático: entra no catálogo, para o próximo não repetir o código.
+  function addToCatalog(f, vars) {
+    if (!cat()) return;
+    const ks = flowInputs(f);
+    const codeK = ks.find((k) => isAutoVar(f, k));
+    if (!codeK) return;
+    const gK = ks.find((k) => askOf(f, k).fonte === "grupos");
+    const nK = ks.find((k) => NAME_VAR.test(k));
+    const pK = ks.find((k) => PRICE_VAR.test(k));
+    const price = pK ? parseFloat(String(vars[pK]).replace(/[^\d,.-]/g, "").replace(/\./g, "").replace(",", ".")) : null;
+    cat().addLocal({ group: vars[gK], code: vars[codeK], name: nK ? vars[nK] : "", price: isNaN(price) ? null : price });
+  }
+
+  // Gera os códigos automáticos de um produto do lote (reserved: códigos já separados para os anteriores).
+  function loteCodes(f, values, reserved) {
+    const ks = flowInputs(f);
+    const gK = ks.find((k) => askOf(f, k).fonte === "grupos");
+    for (const k of ks) {
+      if (!isAutoVar(f, k)) continue;
+      if (!gK || !values[gK]) return `falta o grupo para gerar o ${k}`;
+      const nc = askOf(f, k).fonte === "codigo_livre" ? cat().freeCode(values[gK], reserved) : cat().nextCode(values[gK], reserved);
+      if (!nc) return `não consegui gerar o ${k} do grupo ${values[gK]}`;
+      values[k] = String(nc.code);
+      reserved.push(nc.code);
+    }
+    return null;
+  }
+
+  function loteLabel(f, it) {
+    const ks = flowInputs(f);
+    const code = ks.filter((k) => isAutoVar(f, k)).map((k) => it.values[k]);
+    const rest = ks.filter((k) => !isAutoVar(f, k)).map((k) => (PRICE_VAR.test(k) ? `R$ ${it.values[k]}` : it.values[k]));
+    return [...code, ...rest].filter(Boolean).join(" — ");
+  }
+
+  async function loteRequest(arg, reply, chat) {
+    const all = deps.getFlows();
+    if (arg) {
+      const f = all[parseInt(arg, 10) - 1];
+      if (!f) return reply(`Não existe o fluxo ${arg}. Veja a lista com /comandos`);
+      return loteStart(f, reply, chat);
+    }
+    const list = loteFlows();
+    if (!list.length) return reply("📋 Para cadastrar em lote, o fluxo precisa ter uma pergunta com a fonte *Escolher um grupo do catálogo* (tela *Perguntas* do fluxo).");
+    if (list.length === 1) return loteStart(list[0], reply, chat);
+    lote = { chat, step: "fluxo", opcoes: list.map((f) => f.id), at: Date.now() };
+    return reply(`📋 Qual fluxo vai cadastrar os produtos?\n${fmtOpts(list.map((f) => f.name))}\n_Responda o número._`);
+  }
+
+  async function loteStart(f, reply, chat) {
+    if (lote && lote.step === "rodando") return reply(`⏳ Já estou cadastrando um lote (${lote.done}/${lote.items.length}). Responda *parar* para parar.`);
+    const cols = loteCols(f);
+    if (!cols.length) return reply(`O fluxo *${f.name}* não tem nenhuma {{variável}} para preencher.`);
+    lote = { chat, flowId: f.id, step: "arquivo", at: Date.now() };
+    const exemplo = cols.map((k) => {
+      const q = askOf(f, k);
+      if (q.fonte === "grupos" && cat()) return cat().groupNames()[0] || "Grupo";
+      if (q.opcoes.length) return q.opcoes[0];
+      if (PRICE_VAR.test(k)) return "12,50";
+      if (NAME_VAR.test(k)) return "Nome do produto";
+      return `(${k})`;
+    }).join(";");
+    const autos = flowInputs(f).filter((k) => isAutoVar(f, k));
+    const msg = `📋 *Cadastro em lote — ${f.name}*\n` +
+      `Preencha o arquivo modelo e me mande de volta aqui:\n` +
+      `• a *1ª linha* são as colunas (não mude);\n` +
+      `• da *2ª linha* em diante, *um produto por linha*, com as colunas separadas por *;* (ponto e vírgula).\n\n` +
+      `Exemplo:\n${cols.join(";")}\n${exemplo}\n\n` +
+      (autos.length ? `🔢 O *${autos.join(", ")}* eu gero sozinho, pelo grupo de cada produto.\n` : "") +
+      `Antes de cadastrar eu mostro um resumo para você conferir.`;
+    return reply(msg, { document: Buffer.from(Lote.template(cols), "utf8"), fileName: `modelo-${slug(f.name)}.txt`, mimetype: "text/plain" });
+  }
+
+  // Arquivo recebido (WhatsApp ou chat do app). Retorna false se não for um .txt de lote.
+  async function handleFile(file, reply, chat) {
+    const name = String(file.name || "");
+    if (!/\.(txt|csv)$/i.test(name) && !/^text\//.test(file.mimetype || "")) return false;
+    if (lote && lote.step === "rodando") { await reply(`⏳ Já estou cadastrando um lote (${lote.done}/${lote.items.length}). Mande o arquivo novo quando ele terminar.`); return true; }
+    if (!cat()) { await reply("📦 Para cadastrar em lote eu preciso do catálogo de produtos. Importe o relatório na aba *WhatsApp*, quadro *Catálogo de produtos*."); return true; }
+    // Para qual fluxo: o que pediu o modelo; senão, o único fluxo de lote; senão, o primeiro cujas colunas batem.
+    let f = lote && lote.chat === chat && lote.flowId ? deps.getFlows().find((x) => x.id === lote.flowId) : null;
+    const cands = loteFlows();
+    if (!f && cands.length === 1) f = cands[0];
+    if (!f) f = cands.find((x) => !Lote.parse(file.data, loteCols(x)).erro) || null;
+    if (!f) {
+      await reply(cands.length ? `📋 Recebi *${name}*, mas não sei para qual fluxo é. Mande *cadastrar vários produtos* primeiro, que eu te passo o modelo.`
+        : "📋 Para cadastrar em lote, o fluxo precisa ter uma pergunta com a fonte *Escolher um grupo do catálogo* (tela *Perguntas* do fluxo).");
+      return true;
+    }
+    const cols = loteCols(f);
+    const parsed = Lote.parse(file.data, cols);
+    if (parsed.erro) {
+      lote = { chat, flowId: f.id, step: "arquivo", at: Date.now() };
+      await reply(`❌ Não consegui ler *${name}*: ${parsed.erro}.\n\nExemplo:\n${cols.join(";")}\n_Corrija e mande de novo._`);
+      return true;
+    }
+    const items = [];
+    const erros = [];
+    const avisos = [];
+    const nomes = new Map();
+    const reserved = [];
+    const nK = cols.find((k) => NAME_VAR.test(k));
+    for (const row of parsed.rows) {
+      const values = {};
+      const errs = [];
+      for (const k of cols) {
+        let v = row.values[k] || "";
+        const q = askOf(f, k);
+        if (!v) { errs.push(`falta *${k}*`); continue; }
+        if (q.fonte === "grupos") {
+          const g = pickGroup(v);
+          if (!g) { errs.push(`o grupo "${v}" não existe no catálogo`); continue; }
+          v = g;
+        } else if (q.opcoes.length) {
+          const m = matchOpt(v, q.opcoes);
+          if (!m) { errs.push(`"${v}" não está nas opções de ${k} (${q.opcoes.join(", ")})`); continue; }
+          v = m;
+        } else if (PRICE_VAR.test(k)) {
+          const m = Lote.money(v);
+          if (!m) { errs.push(`o ${k} "${v}" não é um valor`); continue; }
+          v = m;
+        }
+        values[k] = v;
+      }
+      if (!errs.length) { const e = loteCodes(f, values, reserved); if (e) errs.push(e); }
+      if (errs.length) { erros.push(`Linha ${row.line}: ${errs.join("; ")}`); continue; }
+      if (nK) {
+        const key = normTxt(values[nK]);
+        const dup = cat().exists(values[nK]);
+        if (dup) avisos.push(`Linha ${row.line}: *${values[nK]}* já existe no catálogo (${dup.code}, ${dup.group})`);
+        if (nomes.has(key)) avisos.push(`Linha ${row.line}: *${values[nK]}* repetido (igual à linha ${nomes.get(key)})`);
+        else nomes.set(key, row.line);
+      }
+      items.push({ line: row.line, values });
+    }
+    const MAX = 40;
+    const lista = items.slice(0, MAX).map((it, i) => `${i + 1}. ${loteLabel(f, it)}`).join("\n") + (items.length > MAX ? `\n... e mais ${items.length - MAX}` : "");
+    let msg = `📋 *${name}* — ${parsed.rows.length} ${parsed.rows.length === 1 ? "linha" : "linhas"} para *${f.name}*\n`;
+    if (items.length) msg += `\n✅ *${items.length}* ${items.length === 1 ? "produto pronto" : "produtos prontos"}:\n${lista}\n`;
+    if (erros.length) msg += `\n❌ *${erros.length}* com problema (não vou cadastrar):\n${erros.slice(0, 20).join("\n")}${erros.length > 20 ? "\n..." : ""}\n`;
+    if (avisos.length) msg += `\n⚠ Atenção:\n${avisos.slice(0, 10).join("\n")}${avisos.length > 10 ? "\n..." : ""}\n`;
+    if (!items.length) {
+      lote = { chat, flowId: f.id, step: "arquivo", at: Date.now() };
+      await reply(msg + "\nNenhum produto para cadastrar. Corrija o arquivo e mande de novo.");
+      return true;
+    }
+    lote = { chat, flowId: f.id, step: "confirmar", items, at: Date.now() };
+    await reply(msg + `\nResponda *sim* para cadastrar ${items.length === 1 ? "o produto" : `os ${items.length}, um depois do outro,`} ou *não* para cancelar.`);
+    return true;
+  }
+
+  async function loteRun(f, reply) {
+    const items = lote.items;
+    const n = items.length;
+    lote.step = "rodando";
+    lote.done = 0;
+    lote.stop = false;
+    await reply(`▶ Cadastrando ${n} ${n === 1 ? "produto" : "produtos"} com *${f.name}*. Responda *parar* para parar depois do produto atual.`);
+    const t0 = Date.now();
+    let fail = null;
+    let i = 0;
+    for (; i < n; i++) {
+      if (lote.stop) break;
+      const it = items[i];
+      // O código é recalculado na hora (o catálogo já tem os anteriores do lote).
+      const err = loteCodes(f, it.values, []);
+      if (err) { fail = { it, msg: err }; break; }
+      if (deps.getRunning().some((r) => r.id === f.id)) { fail = { it, msg: "o fluxo já está em execução" }; break; }
+      const r = await deps.runFlow(f, { ...it.values, _waChat: reply.chat && reply.chat !== "local" ? reply.chat : "" });
+      if (r.status !== "done") {
+        fail = { it, msg: r.status === "stopped" ? `fluxo finalizado no passo ${r.step}` : r.status === "condition" ? `condição não atendida no passo ${r.step}` : r.status === "busy" ? "o fluxo já está em execução" : `erro no passo ${r.step}: ${r.message}` };
+        break;
+      }
+      try { addToCatalog(f, it.values); } catch {}
+      lote.done++;
+      await reply(`✅ ${i + 1}/${n} ${loteLabel(f, it)}`);
+    }
+    const secs = Math.round((Date.now() - t0) / 1000);
+    const resto = items.slice(i); // inclui o que deu erro (pode ter ficado pela metade)
+    let msg = `🏁 *Lote*: ${lote.done} de ${n} ${n === 1 ? "cadastrado" : "cadastrados"} em ${secs >= 60 ? `${Math.floor(secs / 60)}min ${secs % 60}s` : `${secs}s`}.`;
+    if (fail) msg += `\n❌ Parou na linha ${fail.it.line} (*${loteLabel(f, fail.it)}*): ${fail.msg}.\nConfira no sistema se esse produto ficou pela metade.`;
+    else if (resto.length) msg += `\n⏹ Parei a seu pedido.`;
+    lote = null;
+    if (resto.length) {
+      const cols = loteCols(f);
+      const txt = Lote.template(cols) + resto.map((it) => cols.map((k) => it.values[k]).join(";")).join("\r\n") + "\r\n";
+      return reply(msg + `\nOs ${resto.length} que faltaram estão neste arquivo: é só mandar de volta para continuar.`, { document: Buffer.from(txt, "utf8"), fileName: `faltaram-${slug(f.name)}.txt`, mimetype: "text/plain" });
+    }
+    return reply(msg);
+  }
+
+  const loteActive = (chat) => !!lote && lote.chat === chat;
+  // Respostas durante o lote (escolher fluxo, confirmar, parar). Retorna true se tratou.
+  async function loteNatural(text, reply, chat) {
+    if (!lote || lote.chat !== chat) return false;
+    if (lote.step === "rodando") {
+      if (STOP_LOTE.test(text.trim())) { lote.stop = true; await reply("⏹ Ok, vou parar depois do produto atual."); return true; }
+      await reply(`⏳ Estou cadastrando o lote (${lote.done}/${lote.items.length}). Responda *parar* para parar depois do produto atual.`);
+      return true;
+    }
+    const limite = lote.step === "arquivo" ? 30 * 60000 : 15 * 60000;
+    if (Date.now() - lote.at > limite) { lote = null; return false; }
+    if (NO.test(text)) { lote = null; await reply("Ok, cancelei o cadastro em lote."); return true; }
+    if (lote.step === "fluxo" && /^\d{1,2}$/.test(text.trim())) {
+      const f = deps.getFlows().find((x) => x.id === lote.opcoes[parseInt(text, 10) - 1]);
+      if (!f) { await reply("Responda o número de um fluxo da lista."); return true; }
+      await loteStart(f, reply, chat);
+      return true;
+    }
+    if (lote.step === "confirmar" && YES.test(text)) {
+      const f = deps.getFlows().find((x) => x.id === lote.flowId);
+      if (!f) { lote = null; await reply("O fluxo do lote não existe mais."); return true; }
+      await loteRun(f, reply);
+      return true;
+    }
+    // Colou as linhas na mensagem em vez de mandar o arquivo.
+    if (lote.step === "arquivo" && /\n/.test(text) && /[;\t|]/.test(text.split("\n")[0])) return handleFile({ name: "lista colada", mimetype: "text/plain", data: text }, reply, chat);
+    return false;
+  }
+
   // Pergunta o próximo valor que falta, pede confirmação ou já executa.
   async function advanceTalk(reply) {
     const f = deps.getFlows().find((x) => x.id === talk.flowId);
@@ -688,21 +947,17 @@ function createWhatsApp(deps) {
     const auto = talk.auto;
     talk = null;
     // Produto criado com código automático: entra no catálogo, para o próximo não repetir o código.
-    const onDone = auto && cat() ? () => {
-      const ks = flowInputs(f);
-      const codeK = Object.keys(auto)[0];
-      const gK = ks.find((k) => askOf(f, k).fonte === "grupos");
-      const nK = ks.find((k) => NAME_VAR.test(k));
-      const pK = ks.find((k) => /^(preco|valor|price)$/i.test(k));
-      const price = pK ? parseFloat(String(vars[pK]).replace(/[^\d,.-]/g, "").replace(/\./g, "").replace(",", ".")) : null;
-      cat().addLocal({ group: vars[gK], code: vars[codeK], name: nK ? vars[nK] : "", price: isNaN(price) ? null : price });
-    } : null;
+    const onDone = auto && cat() ? () => addToCatalog(f, vars) : null;
     return runAndReport(f, reply, vars, onDone);
   }
 
   async function handleNatural(text, reply, chat) {
     // Continuação de uma conversa (valor pedido ou confirmação), por até 5 minutos.
     if (talk && (talk.chat !== chat || Date.now() - talk.at > 5 * 60000)) talk = null;
+    // Cadastro em lote em andamento (confirmar, parar, escolher o fluxo).
+    if (!talk && (await loteNatural(text, reply, chat))) return;
+    // "cadastrar vários produtos", "cadastrar produtos por txt": manda o modelo do arquivo.
+    if (!talk && LOTE_VERB.test(normTxt(text)) && LOTE_QTD.test(normTxt(text))) return loteRequest("", reply, chat);
     // Resposta com só o número, depois de uma lista de PDFs.
     if (!talk && filePick && filePick.chat === chat && /^\d{1,2}$/.test(text.trim())) return sendPicked(parseInt(text, 10), reply, chat);
     if (talk) {
@@ -816,7 +1071,7 @@ function createWhatsApp(deps) {
     if (config.enabled && fs.existsSync(path.join(AUTH, "creds.json"))) connect();
   }
 
-  return { getState, connect, disconnect, saveConfig, autoStart, handleCommand, handleNatural, runningChanged, sendFileTo, _onDialog: onDialog,
+  return { getState, connect, disconnect, saveConfig, autoStart, handleCommand, handleNatural, handleFile, loteActive, runningChanged, sendFileTo, _onDialog: onDialog,
     // Só para testes: usa uma conexão simulada.
     _useSocket(fake, fakeLib) { sock = fake; lib = fakeLib; status = "connected"; } };
 }
