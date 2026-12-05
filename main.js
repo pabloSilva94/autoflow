@@ -16,6 +16,7 @@ const nodemailer = require("nodemailer");
 const { pathToFileURL } = require("url");
 const { createWhatsApp } = require("./whatsapp");
 const { createIA } = require("./ia");
+const { createUia, stepFromInfo, describe: describeEl } = require("./uia");
 
 const DATA = () => path.join(app.getPath("userData"), "flows.json");
 const FOLDERS = () => path.join(app.getPath("userData"), "folders.json");
@@ -28,6 +29,8 @@ const controls = new Map(); // id do fluxo -> { paused, stopped, child, wake }
 let statusOverlay = null;
 let wa = null;
 let ia = null;
+let uia = null; // leitor de tela (UI Automation), criado na primeira vez que precisar
+const getUia = () => uia || (uia = createUia({ log: (m) => log(m) }));
 
 const load = () => {
   try {
@@ -69,6 +72,8 @@ const LABELS = {
   mouse_pos: "Posição do mouse",
   mouse_scroll: "Rolar",
   whatsapp_file: "Enviar arquivo no WhatsApp",
+  click_element: "Clicar no elemento",
+  window: "Janela do programa",
 };
 
 const render = (s, ctx) => {
@@ -220,8 +225,62 @@ async function waitFor(ms, ctl) {
   await checkpoint(ctl);
 }
 
+// ---- Clicar no elemento / Janela do programa (ver uia.js) ----
+const secs = (v, def) => { const n = parseFloat(String(v ?? "").replace(",", ".")); return isNaN(n) ? def : Math.max(0, n); };
+const procName = (p) => String(p.programa || (p.caminho ? path.basename(p.caminho) : "")).trim().replace(/\.exe$/i, "");
+
+async function clickElement(p, ctx) {
+  let pos = {};
+  try { pos = JSON.parse(p.pos || "{}"); } catch {}
+  const spec = { ...pos, proc: procName(p), title: p.janela || "", name: p.nome || "", type: p.tipo || "", aid: p.id || "", kind: p.kind || "simples" };
+  if (!spec.proc) throw new Error("falta o programa: capture o elemento de novo (botão 🎯)");
+  const hasId = !!(spec.name || spec.aid);
+  const parar = /^parar/i.test(p.se_nao_achar || "");
+  const limit = Date.now() + secs(p.espera, 10) * 1000;
+  const u = getUia();
+  let r;
+  // Tenta até achar (a tela pode ainda estar carregando); a posição fica para a última tentativa.
+  for (;;) {
+    await checkpoint(ctx.ctl);
+    const final = Date.now() >= limit;
+    r = await u.tryClick(spec, !hasId || (final && !parar));
+    if (r.state === "clicked") break;
+    if (final) break;
+    await waitFor(300, ctx.ctl);
+  }
+  if (r.state === "nowindow") throw new Error(`a janela do programa ${spec.proc} não está aberta`);
+  if (r.state !== "clicked") throw new Error(`não achei o ${describeEl(p)} na tela`);
+  if (r.how === "posicao" && hasId) log(`   ↳ não achei o ${describeEl(p)}: cliquei pela posição dentro da janela`);
+  return ctx.last;
+}
+
+async function focusWindow(p, ctx) {
+  const spec = { proc: procName(p), title: p.janela || "", state: /^max/i.test(p.estado || "") ? "max" : "" };
+  if (!spec.proc) throw new Error("informe o programa (ex.: BitBarAdmin2) ou o caminho do .exe");
+  const u = getUia();
+  let r = await u.focus(spec);
+  if (r.state === "ok") return ctx.last;
+  const mode = String(p.fechado || "abrir e esperar").toLowerCase();
+  if (!p.caminho || mode.startsWith("parar")) throw new Error(`o programa ${spec.proc} não está aberto`);
+  const e = await shell.openPath(p.caminho);
+  if (e) throw new Error(e);
+  if (mode.includes("parar")) throw new Error(`o programa ${spec.proc} estava fechado. Abri agora: espere carregar (e faça o login, se pedir) e rode de novo.`);
+  log(`   ↳ ${spec.proc} estava fechado: abrindo e esperando a janela...`);
+  const limit = Date.now() + secs(p.espera, 60) * 1000;
+  while (Date.now() < limit) {
+    await waitFor(1000, ctx.ctl);
+    r = await u.focus(spec);
+    if (r.state === "ok") { await waitFor(1500, ctx.ctl); await u.focus(spec); return ctx.last; }
+  }
+  throw new Error(`abri o ${spec.proc}, mas a janela não apareceu em ${secs(p.espera, 60)}s`);
+}
+
 async function executeSingleStep(type, p, ctx) {
   switch (type) {
+    case "click_element":
+      return clickElement(p, ctx);
+    case "window":
+      return focusWindow(p, ctx);
     case "whatsapp_file":
       if (!wa) throw new Error("WhatsApp indisponível");
       return wa.sendFileTo({ file: p.file, to: p.to, caption: p.caption, chat: ctx._waChat });
@@ -594,6 +653,7 @@ public class Rec {
 const REC_PS = '$src = @"\n' + REC_SRC + '\n"@\nAdd-Type -ReferencedAssemblies System.Windows.Forms -TypeDefinition $src\n[Rec]::Run()';
 
 let rec = null;
+const SELF = new RegExp("^(" + path.basename(process.execPath, ".exe").replace(/\W/g, "") + "|electron|autoflow)$", "i");
 
 function eventsToSteps(events, pauses) {
   const acts = [];
@@ -605,7 +665,7 @@ function eventsToSteps(events, pauses) {
         prev.end = e.t;
         continue;
       }
-      acts.push({ type: "click", kind: e.v === "R" ? "direito" : "simples", btn: e.v, x: e.x, y: e.y, start: e.t, end: e.t });
+      acts.push({ type: "click", kind: e.v === "R" ? "direito" : "simples", btn: e.v, x: e.x, y: e.y, info: e.info, start: e.t, end: e.t });
     } else {
       const d = parseInt(e.v) || 0;
       if (prev && prev.type === "scroll" && e.t - prev.end < 700) {
@@ -626,7 +686,11 @@ function eventsToSteps(events, pauses) {
       if (gap >= 0.4) steps.push({ type: "delay", params: { seconds: String(Math.round(gap * 10) / 10) } });
     }
     if (a.type === "click") {
-      steps.push({ type: "mouse_click", params: { x: String(a.x), y: String(a.y), kind: a.kind } });
+      const info = a.info;
+      // Clique numa janela de programa: vira "Clicar no elemento" (funciona em outra tela/resolução).
+      const usable = info && info.proc && info.ww && !SELF.test(info.proc) && !(info.proc === "explorer" && !info.title);
+      if (usable) steps.push({ type: "click_element", params: stepFromInfo(info, a.kind) });
+      else steps.push({ type: "mouse_click", params: { x: String(a.x), y: String(a.y), kind: a.kind } });
     } else {
       const n = Math.round(-a.delta / 120);
       if (n === 0) continue;
@@ -644,6 +708,7 @@ function startRec(opts) {
     return;
   }
   const events = [];
+  getUia().warm();
   const enc = Buffer.from(REC_PS, "utf16le").toString("base64");
   const child = spawn("powershell", ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", enc], { windowsHide: true });
   rec = { child, events, pauses: opts.pauses !== false, overlay: null, err: "", timer: null };
@@ -655,7 +720,12 @@ function startRec(opts) {
       const line = buf.slice(0, i).trim();
       buf = buf.slice(i + 1);
       const [t, x, y, v] = line.split("|");
-      if ((t === "C" || t === "S") && v !== undefined) events.push({ t: Date.now(), type: t, x: +x, y: +y, v });
+      if ((t === "C" || t === "S") && v !== undefined) {
+        const ev = { t: Date.now(), type: t, x: +x, y: +y, v };
+        // O que foi clicado (botão, campo...): lido na hora, antes de a tela mudar.
+        if (t === "C") ev.info = getUia().inspectAt(+x, +y).catch(() => null);
+        events.push(ev);
+      }
     }
   });
   child.stderr.on("data", (d) => { rec && (rec.err += d.toString()); });
@@ -680,7 +750,7 @@ function startRec(opts) {
   log("⏺ Gravando mouse... faça as ações e pressione F9 para parar.");
 }
 
-function stopRec() {
+async function stopRec() {
   if (!rec) return;
   const r = rec;
   rec = null;
@@ -689,6 +759,7 @@ function stopRec() {
   try { exec(`taskkill /pid ${r.child.pid} /T /F`, { windowsHide: true }); } catch {}
   if (r.overlay && !r.overlay.isDestroyed()) r.overlay.destroy();
   if (win && !win.isDestroyed()) { win.restore(); win.focus(); }
+  for (const e of r.events) if (e.info) e.info = await Promise.race([e.info, sleep(5000).then(() => null)]);
   const steps = eventsToSteps(r.events, r.pauses);
   log(`⏹ Gravação finalizada: ${steps.length} passo(s) criado(s).`);
   if (win && !win.isDestroyed()) win.webContents.send("rec:done", steps);
@@ -785,6 +856,52 @@ ipcMain.handle("ia:config", (_, c) => ia.saveConfig(c || {}));
 ipcMain.handle("ia:download", (_, id) => { ia.startDownload(id).catch(() => {}); return ia.getState(); });
 ipcMain.handle("ia:cancel", () => ia.cancelDownload());
 ipcMain.handle("ia:remove", (_, id) => ia.removeModel(id));
+// ---- Chat local: conversa com o assistente dentro do AutoFlow, sem WhatsApp ----
+// Usa exatamente o mesmo atendimento do WhatsApp (comandos com "/" e pedidos para a IA);
+// as respostas, prints e PDFs vão para a aba Chat em vez de uma conversa do WhatsApp.
+const CHAT_DIR = () => path.join(require("os").tmpdir(), "autoflow-chat");
+function chatMsg(text, media) {
+  const m = { from: "bot", text: String(text || "") };
+  if (Buffer.isBuffer(media)) {
+    const mime = media[0] === 0xff && media[1] === 0xd8 ? "image/jpeg" : "image/png";
+    m.image = `data:${mime};base64,${media.toString("base64")}`;
+  } else if (media && Buffer.isBuffer(media.document)) {
+    fs.mkdirSync(CHAT_DIR(), { recursive: true });
+    const file = path.join(CHAT_DIR(), path.basename(media.fileName || "arquivo"));
+    fs.writeFileSync(file, media.document);
+    m.file = { name: path.basename(file), path: file, size: media.document.length };
+  }
+  return m;
+}
+ipcMain.handle("chat:send", async (_, raw) => {
+  const text = String(raw || "").trim().slice(0, 2000);
+  if (!text || !wa) return false;
+  const reply = async (t, media) => { if (win && !win.isDestroyed()) win.webContents.send("chat:msg", chatMsg(t, media)); };
+  reply.chat = "local";
+  log(`💬 Chat: ${text}`);
+  try {
+    if (text.startsWith("/")) await wa.handleCommand(text, reply);
+    else {
+      const st = ia.getState();
+      const model = st.models.find((m) => m.id === st.config.model);
+      if (!model || !model.installed) {
+        await reply("🧠 A IA ainda não está baixada. Na aba *WhatsApp*, no quadro *Assistente com IA*, clique em *Baixar*.\n\nEnquanto isso, os comandos com / já funcionam aqui: */comandos*, */status*, */print*...");
+      } else {
+        if (st.status !== "pronta") await reply("⏳ Carregando a IA (só na primeira mensagem, alguns segundos)...");
+        await wa.handleNatural(text, reply, "local");
+      }
+    }
+  } catch (e) {
+    await reply(`❌ ${e.message}`);
+  }
+  return true;
+});
+// Abre um PDF que o assistente "mandou" no chat (só os arquivos da pasta do chat).
+ipcMain.handle("chat:open", (_, file) => {
+  const f = path.resolve(String(file || ""));
+  if (path.dirname(f) !== path.resolve(CHAT_DIR())) return "arquivo inválido";
+  return shell.openPath(f);
+});
 ipcMain.handle("ia:test", async (_, text) => {
   try { return { ok: true, r: await ia.interpret(String(text || ""), flows, null) }; }
   catch (e) { return { ok: false, error: e.message }; }
@@ -809,6 +926,38 @@ ipcMain.handle("flow:import", async () => {
 });
 ipcMain.handle("auto:get", () => app.getLoginItemSettings().openAtLogin);
 ipcMain.handle("auto:set", (_, v) => app.setLoginItemSettings({ openAtLogin: !!v }));
+// Captura de um elemento para a ação "Clicar no elemento": o usuário aponta o mouse e aperta F8.
+let capturing = null;
+ipcMain.handle("uia:capture", () => new Promise((resolve) => {
+  if (capturing || rec) return resolve(null);
+  const u = getUia();
+  u.warm();
+  const html = '<body style="margin:0;font:600 14px Segoe UI;background:#1565c0;color:#fff;display:flex;flex-direction:column;align-items:center;justify-content:center;height:100vh">🎯 Aponte o mouse para o botão e aperte F8<small style="font-weight:400;opacity:.85">Esc cancela</small></body>';
+  const wa = screen.getPrimaryDisplay().workArea;
+  const ov = new BrowserWindow({ width: 380, height: 54, x: wa.x + wa.width - 400, y: wa.y + 12, frame: false, alwaysOnTop: true, focusable: false, skipTaskbar: true, resizable: false, show: false });
+  ov.setIgnoreMouseEvents(true);
+  ov.loadURL("data:text/html;charset=utf-8," + encodeURIComponent(html));
+  ov.once("ready-to-show", () => ov.showInactive());
+  const finish = async (ok) => {
+    if (!capturing) return;
+    clearTimeout(capturing.timer);
+    capturing = null;
+    globalShortcut.unregister("F8");
+    globalShortcut.unregister("Escape");
+    let out = null;
+    if (ok) {
+      try { const info = await u.inspect(); out = { info, step: stepFromInfo(info) }; }
+      catch (e) { out = { error: e.message }; }
+    }
+    if (!ov.isDestroyed()) ov.destroy();
+    if (win && !win.isDestroyed()) { win.restore(); win.focus(); }
+    resolve(out);
+  };
+  capturing = { timer: setTimeout(() => finish(false), 120000) };
+  globalShortcut.register("F8", () => finish(true));
+  globalShortcut.register("Escape", () => finish(false));
+  win.minimize();
+}));
 ipcMain.handle("rec:start", (_, o) => startRec(o || {}));
 ipcMain.handle("rec:stop", () => stopRec());
-app.on("will-quit", () => globalShortcut.unregisterAll());
+app.on("will-quit", () => { globalShortcut.unregisterAll(); if (uia) uia.stop(); });

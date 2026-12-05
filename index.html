@@ -12,6 +12,7 @@
     <div class="nav-tabs">
       <button id="tabFlows" class="tab-btn active">Fluxos</button>
       <button id="tabLogs" class="tab-btn">Logs</button>
+      <button id="tabChat" class="tab-btn">Chat</button>
       <button id="tabWa" class="tab-btn">WhatsApp</button>
     </div>
     <ul id="list"></ul>
@@ -172,6 +173,31 @@
 /ignorar           continua o fluxo pausado sem clicar
 /pdf nota joão     procura um PDF nas pastas liberadas e manda
 /enviar 2          manda o PDF 2 da lista que o robô mostrou</pre>
+      </div>
+    </div>
+
+    <!-- Aba Chat: testar o assistente sem WhatsApp -->
+    <div id="viewChat" class="view-section" hidden>
+      <div class="card chat-card">
+        <div class="row between">
+          <h3>💬 Testar o assistente</h3>
+          <div class="row gap-sm">
+            <span id="chatIa" class="wa-status"></span>
+            <button id="chatClear" class="mini">Limpar</button>
+          </div>
+        </div>
+        <small class="chat-hint">Converse como no WhatsApp, mas aqui dentro: os pedidos rodam os fluxos de verdade neste computador. Não precisa conectar o WhatsApp.</small>
+        <div id="chatLog" class="chat-log"></div>
+        <div class="chat-chips">
+          <button class="chip-mini" data-chat="/comandos">/comandos</button>
+          <button class="chip-mini" data-chat="/status">/status</button>
+          <button class="chip-mini" data-chat="/print">/print</button>
+          <button class="chip-mini" data-chat="o que você sabe fazer?">o que você sabe fazer?</button>
+        </div>
+        <div class="chat-input">
+          <textarea id="chatText" rows="2" placeholder="Escreva aqui... (Enter envia, Shift+Enter pula linha)"></textarea>
+          <button id="chatSend" class="primary">Enviar</button>
+        </div>
       </div>
     </div>
 

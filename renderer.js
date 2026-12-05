@@ -48,7 +48,26 @@ const ACTIONS = {
     { k: 'file', l: 'Arquivo a enviar', d: 'C:\\pasta\\dados.json' },
     { k: 'headers', l: 'Headers (JSON)', d: '{}' },
     { k: 'repeat', l: 'Repetições (vezes)', d: '1' }] },
-  mouse_click: { label: 'Mouse: clicar na tela', fields: [
+  click_element: { label: 'Clicar no elemento (botão, campo, item)', capture: true, fields: [
+    { k: 'programa', l: 'Programa (nome do processo, ex.: BitBarAdmin2)', d: '' },
+    { k: 'janela', l: 'Título da janela (opcional; ajuda quando o programa tem várias)', d: '' },
+    { k: 'nome', l: 'Nome do elemento (texto do botão/item; pode usar {{variável}})', d: '' },
+    { k: 'tipo', l: 'Tipo do elemento (Button, Edit, ListItem...)', d: '' },
+    { k: 'id', l: 'Código interno do elemento (se o programa informar)', d: '' },
+    { k: 'kind', l: 'Tipo de clique (simples / duplo / direito)', d: 'simples' },
+    { k: 'espera', l: 'Esperar o elemento aparecer por até (segundos)', d: '10' },
+    { k: 'se_nao_achar', l: 'Se não achar pelo nome (usar a posição / parar)', d: 'usar a posição' },
+    { k: 'pos', l: 'Posição gravada na janela (plano B — preenchido pela captura)', d: '' },
+    { k: 'repeat', l: 'Repetições (vezes)', d: '1' }] },
+  window: { label: 'Janela do programa (trazer para frente / abrir)', fields: [
+    { k: 'programa', l: 'Programa (nome do processo, ex.: BitBarAdmin2)', d: '' },
+    { k: 'caminho', l: 'Caminho do .exe (para abrir se estiver fechado)', d: '' },
+    { k: 'janela', l: 'Título da janela (opcional)', d: '' },
+    { k: 'estado', l: 'Janela (maximizar / normal)', d: 'maximizar' },
+    { k: 'fechado', l: 'Se estiver fechado (abrir e esperar / abrir e parar / parar)', d: 'abrir e esperar' },
+    { k: 'espera', l: 'Esperar a janela abrir por até (segundos)', d: '60' },
+    { k: 'repeat', l: 'Repetições (vezes)', d: '1' }] },
+  mouse_click: { label: 'Mouse: clicar na tela (posição fixa)', fields: [
     { k: 'x', l: 'Posição X', d: '500' },
     { k: 'y', l: 'Posição Y', d: '400' },
     { k: 'kind', l: 'Tipo (simples / duplo / direito)', d: 'simples' },
@@ -83,7 +102,7 @@ const ACTIONS = {
 };
 
 const ACTION_GROUPS = [
-  { label: 'Mouse', items: ['mouse_click', 'mouse_scroll', 'mouse_pos'] },
+  { label: 'Mouse e janelas', items: ['click_element', 'window', 'mouse_click', 'mouse_scroll', 'mouse_pos'] },
   { label: 'Teclado', items: ['type_text', 'press_keys'] },
   { label: 'Web e rede', items: ['http', 'http_upload', 'web_upload'] },
   { label: 'Arquivos e sistema', items: ['command', 'open', 'write_file'] },
@@ -92,7 +111,9 @@ const ACTION_GROUPS = [
 ];
 
 const ACTION_META = {
-  mouse_click: { icon: '🖱️', desc: 'Move o cursor até a posição X/Y da tela e clica (clique simples, duplo ou com o botão direito).' },
+  click_element: { icon: '🎯', desc: 'Clica num botão, campo ou item pelo nome, em qualquer tela ou resolução. Use 🎯 Capturar e aponte para o elemento (F8). Se o programa não informar o nome, usa a posição dentro da janela.' },
+  window: { icon: '🪟', desc: 'Traz a janela de um programa para a frente (e maximiza), para os cliques sempre começarem igual. Se estiver fechado, pode abrir.' },
+  mouse_click: { icon: '🖱️', desc: 'Move o cursor até a posição X/Y da tela e clica. Só funciona em telas iguais à sua: prefira "Clicar no elemento".' },
   mouse_scroll: { icon: '↕️', desc: 'Rola a página para cima ou para baixo usando a roda do mouse, opcionalmente numa posição X/Y.' },
   mouse_pos: { icon: '📍', desc: 'Espera alguns segundos para você posicionar o mouse e devolve as coordenadas X,Y. Útil para descobrir onde clicar.' },
   type_text: { icon: '⌨️', desc: 'Digita um texto como se você estivesse no teclado, com Enter opcional no final.' },
@@ -143,13 +164,70 @@ const persist = () => window.api.saveFlows(flows);
 const persistFolders = () => window.api.saveFolders(folders);
 const flow = () => (cur !== null ? flows[cur] : null);
 
-const TABS = { tabFlows: 'viewFlows', tabLogs: 'viewLogs', tabWa: 'viewWa' };
+const TABS = { tabFlows: 'viewFlows', tabLogs: 'viewLogs', tabChat: 'viewChat', tabWa: 'viewWa' };
 function showTab(tab) {
   for (const [t, v] of Object.entries(TABS)) {
     $(t).classList.toggle('active', t === tab);
     $(v).hidden = t !== tab;
   }
+  if (tab === 'tabChat') { $('chatText').focus(); chatScroll(); }
 }
+
+// ---- Chat: testar o assistente aqui dentro (mesmo atendimento do WhatsApp) ----
+// Formatação do WhatsApp: *negrito*, _itálico_, ~riscado~, ```código```.
+const waFormat = (t) => esc(t)
+  .replace(/```([\s\S]+?)```/g, '<code>$1</code>')
+  .replace(/(^|[\s(])\*([^*\n]+)\*/g, '$1<b>$2</b>')
+  .replace(/(^|[\s(])_([^_\n]+)_/g, '$1<i>$2</i>')
+  .replace(/(^|[\s(])~([^~\n]+)~/g, '$1<s>$2</s>');
+const chatScroll = () => { const l = $('chatLog'); l.scrollTop = l.scrollHeight; };
+let chatWaiting = 0;
+function chatAdd(m) {
+  const el = document.createElement('div');
+  el.className = 'chat-msg ' + (m.from === 'me' ? 'me' : 'bot');
+  let html = m.text ? `<div class="chat-text">${waFormat(m.text)}</div>` : '';
+  if (m.image) html += `<img class="chat-img" src="${m.image}" alt="print da tela">`;
+  if (m.file) html += `<button class="chat-file" data-file="${esc(m.file.path)}">📄 ${esc(m.file.name)} <small>${Math.max(1, Math.round(m.file.size / 1024))} KB · abrir</small></button>`;
+  html += `<span class="chat-time">${new Date().toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' })}</span>`;
+  el.innerHTML = html;
+  $('chatLog').querySelector('.chat-typing')?.remove();
+  $('chatLog').appendChild(el);
+  if (chatWaiting > 0) chatTyping();
+  chatScroll();
+}
+function chatTyping() {
+  if ($('chatLog').querySelector('.chat-typing')) return;
+  const t = document.createElement('div');
+  t.className = 'chat-msg bot chat-typing';
+  t.innerHTML = '<span></span><span></span><span></span>';
+  $('chatLog').appendChild(t);
+}
+async function chatSend(text) {
+  text = String(text || '').trim();
+  if (!text) return;
+  $('chatText').value = '';
+  chatAdd({ from: 'me', text });
+  chatWaiting++;
+  chatTyping();
+  chatScroll();
+  try { await window.api.chatSend(text); }
+  catch (e) { chatAdd({ from: 'bot', text: '❌ ' + e.message }); }
+  finally {
+    chatWaiting--;
+    if (!chatWaiting) $('chatLog').querySelector('.chat-typing')?.remove();
+  }
+}
+window.api.onChatMsg(chatAdd);
+$('chatSend').onclick = () => chatSend($('chatText').value);
+$('chatText').onkeydown = (e) => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); chatSend($('chatText').value); } };
+$('chatClear').onclick = () => { $('chatLog').innerHTML = ''; };
+document.querySelector('.chat-chips').onclick = (e) => { const b = e.target.closest('[data-chat]'); if (b) chatSend(b.dataset.chat); };
+$('chatLog').onclick = async (e) => {
+  const f = e.target.closest('.chat-file');
+  if (f) { const err = await window.api.chatOpen(f.dataset.file); if (err) alert('Não consegui abrir: ' + err); }
+  const img = e.target.closest('.chat-img');
+  if (img) img.classList.toggle('big');
+};
 for (const t of Object.keys(TABS)) $(t).onclick = () => showTab(t);
 
 $('btnClearLog').onclick = () => { $('log').textContent = ''; };
@@ -573,7 +651,7 @@ function renderSteps() {
   let nodesHtml = '';
   
   f.steps.forEach((s, i) => {
-    const sum = Object.entries(s.params || {}).filter(([k]) => k !== 'password' && k !== 'after')
+    const sum = Object.entries(s.params || {}).filter(([k]) => k !== 'password' && k !== 'after' && k !== 'pos' && k !== 'se_nao_achar' && k !== 'espera')
       .map(([, v]) => String(v).replace(/\s+/g, ' ').slice(0, 30)).join(' | ');
     
     const actionLabel = ACTIONS[s.type] ? ACTIONS[s.type].label : s.type;
@@ -874,12 +952,37 @@ $('dlg').addEventListener('close', () => { $('tipBox').hidden = true; });
 function buildFields(type, saved) {
   syncTypePicker(type);
   const fields = [...ACTIONS[type].fields, WAIT_FIELD];
-  $('fields').innerHTML = fields.map((fd) => {
+  const cap = ACTIONS[type].capture
+    ? '<div class="cap-box"><button type="button" id="capBtn" class="primary">🎯 Capturar elemento</button><span id="capInfo">Clique, vá até o programa, aponte o mouse para o botão e aperte <b>F8</b>.</span></div>'
+    : '';
+  $('fields').innerHTML = cap + fields.map((fd) => {
     const val = saved && saved[fd.k] !== undefined ? saved[fd.k] : fd.d;
     const input = fd.multi ? `<textarea data-k="${fd.k}">${esc(val)}</textarea>` : `<input data-k="${fd.k}" value="${esc(val)}">`;
     return `<label>${esc(fd.l)}${input}</label>`;
   }).join('');
   renderGuide(type);
+  if (ACTIONS[type].capture) $('capBtn').onclick = captureElement;
+}
+
+const EL_TYPE_PT = { Button: 'Botão', Edit: 'Campo', MenuItem: 'Menu', ListItem: 'Item', DataItem: 'Item', TabItem: 'Aba', CheckBox: 'Caixa', RadioButton: 'Opção', ComboBox: 'Lista', Hyperlink: 'Link', TreeItem: 'Item', Text: 'Texto' };
+// 🎯 Capturar: o AutoFlow minimiza, você aponta para o elemento no programa e aperta F8.
+async function captureElement() {
+  const info = $('capInfo');
+  info.textContent = 'Aponte o mouse para o elemento e aperte F8 (Esc cancela)...';
+  const r = await window.api.uiaCapture();
+  if (!r) { info.textContent = 'Captura cancelada.'; return; }
+  if (r.error) { info.textContent = '❌ ' + r.error; return; }
+  for (const [k, v] of Object.entries(r.step)) {
+    const el = $('fields').querySelector(`[data-k="${k}"]`);
+    if (el && k !== 'kind' && k !== 'espera' && k !== 'se_nao_achar') el.value = v;
+  }
+  const i = r.info;
+  const alvo = i.name ? `"${i.name}"` : i.aid ? `#${i.aid}` : '';
+  info.innerHTML = !i.proc
+    ? '⚠ Não achei nenhuma janela nesse ponto. Tente de novo.'
+    : alvo
+      ? `✅ ${esc(EL_TYPE_PT[i.type] || i.type || 'elemento')} ${esc(alvo)} em <b>${esc(i.proc)}</b> (${esc(i.title || 'sem título')}).`
+      : `⚠ <b>${esc(i.proc)}</b> não informa o nome deste ponto: vai clicar pela posição dentro da janela (plano B). Funciona se a janela tiver o mesmo layout, mesmo com outro tamanho ou lugar.`;
 }
 
 const KEY_GUIDE = [
@@ -1025,6 +1128,9 @@ function renderIa(s) {
   $('iaStatus').textContent = label;
   $('iaStatus').dataset.status = s.status === 'pronta' ? 'connected' : s.status === 'erro' ? 'error' : ['baixando', 'carregando'].includes(s.status) ? 'connecting' : 'off';
   $('iaStatus').title = s.error || '';
+  $('chatIa').textContent = '🧠 ' + label;
+  $('chatIa').dataset.status = $('iaStatus').dataset.status;
+  $('chatIa').title = s.error || '';
   const busy = !!s.download;
   $('iaModels').innerHTML = s.models.map((m) => `
     <label class="ia-model${m.id === s.config.model ? ' sel' : ''}">

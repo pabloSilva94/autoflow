@@ -32,10 +32,10 @@ const STEP_NAMES = {
   open: "abrir", message: "mostrar mensagem", email: "enviar e-mail", set_var: "variável",
   if_contains: "condição", web_upload: "enviar arquivo na página", http_upload: "upload HTTP",
   mouse_click: "clicar", type_text: "digitar", press_keys: "teclas", mouse_pos: "posição do mouse",
-  mouse_scroll: "rolar", whatsapp_file: "enviar arquivo no WhatsApp",
+  mouse_scroll: "rolar", whatsapp_file: "enviar arquivo no WhatsApp", click_element: "clicar em", window: "janela do programa",
 };
 // Só estes campos entram na descrição para a IA (nunca senhas).
-const KEY_PARAM = { open: "target", type_text: "text", message: "text", http: "url", command: "command", write_file: "path", email: "to", set_var: "name", press_keys: "keys" };
+const KEY_PARAM = { open: "target", type_text: "text", message: "text", http: "url", command: "command", write_file: "path", email: "to", set_var: "name", press_keys: "keys", click_element: "nome", window: "programa" };
 
 // Valores que o fluxo espera receber: {{nome}} usados nas ações sem um "Variável" antes.
 function flowInputs(flow) {
