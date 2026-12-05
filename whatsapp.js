@@ -386,9 +386,9 @@ function createWhatsApp(deps) {
     if (catCmd) {
       if (!cat()) return reply("📦 Nenhum catálogo de produtos importado. Importe o relatório na aba *WhatsApp*, quadro *Catálogo de produtos*.");
       const [, c, arg] = catCmd;
-      if (/^grupos$/i.test(c)) return reply(`📦 *Grupos do catálogo*\n${groupsList()}`);
-      if (/^produto$/i.test(c)) return reply(arg ? catalogAnswer("quanto custa " + arg) : "Diga o produto: /produto coca lata");
-      return reply(arg ? catalogAnswer("próximo código do grupo " + arg) : `De qual grupo? Ex.: /codigo xis\n${groupsList()}`);
+      if (/^grupos$/i.test(c)) return reply(cat().answer({ tipo: "grupos" }));
+      if (/^produto$/i.test(c)) return reply(arg ? cat().answer({ tipo: "buscar", termo: arg }) : "Diga o produto: /produto coca lata");
+      return reply(arg ? cat().answer({ tipo: "proximo_codigo", grupo: pickGroup(arg) || arg }) : `De qual grupo? Ex.: /codigo xis\n${groupsList()}`);
     }
     const m = text.toLowerCase().match(/^\/([a-zçã-]+)\s*[: ]?\s*(\d+)?\s*$/);
     if (!m) return reply(`Não entendi "${text}".\n\n${helpText()}`);
@@ -558,37 +558,63 @@ function createWhatsApp(deps) {
       talk.faltando = talk.faltando.filter((x) => x !== k);
     }
   }
-  function catalogAnswer(text) {
+  // Perguntas sobre o catálogo. Primeiro sem a IA (casos comuns, na hora); se não reconhecer e
+  // parecer uma pergunta, a IA escolhe a consulta. A resposta sempre sai dos dados do relatório.
+  let catCtx = null; // última consulta da conversa, para "e o mais barato?" / "e nos dogs?"
+  const ACTION = /\b(cadastr(a|ar|e|em|ando)\b|criar?\b|crie\b|adicion(a|ar|e)\b|inclui|incluir|rod[ae]r?\b|execut|pausa|continua|manda|envia|print|clica)/;
+  const QUESTION = /\?\s*$|^(qual|quais|quanto|quantos|quantas|tem|temos|existe|onde|em qual|que|o que|me (fala|diz|mostra|passa|conta|lista)|mostra|lista|e o|e a|e os|e as|e no|e na|e nos|e nas)\b|\b(produtos?|grupos?|preco|codigos?|cardapio|catalogo|caro|barato)\b/;
+  const OPINION = /\b(acha|achas|opiniao|sugere|sugestao|sugestoes|recomenda|indica|deveria|devia|falta|melhorar|ideia|ideias)\b/;
+  const GREET = /^(oi|ola|opa|e ai|bom dia|boa tarde|boa noite|tudo bem|tudo bom|obrigad[oa]|valeu|beleza)\b/;
+  async function catalogReply(text, reply, chat, useIA) {
     const c = cat();
-    if (!c) return null;
+    if (!c) return false;
+    const ctx = catCtx && catCtx.chat === chat && Date.now() - catCtx.at < 10 * 60000 ? catCtx.q : null;
+    let q = c.parseQuestion(text, ctx);
     const t = normTxt(text);
-    if (/^(quais (sao )?(os )?grupos|lista (de|dos) grupos|grupos)\??$/.test(t)) return `📦 *Grupos do catálogo*\n${groupsList()}`;
-    const next = /(proxim[oa]|ultim[oa]) codigo/.test(t);
-    if (next) {
-      const rest = t.replace(/.*codigo\s*/, "").replace(/^(livre\s+)?(d[oa]s?|de|n[oa]s?|para|pro|pra)?\s*(grupo\s+)?(d[oa]s?\s+)?/, "").replace(/\?$/, "").trim();
-      const g = rest ? pickGroup(rest) : null;
-      if (!g) return `De qual grupo? Responda, por exemplo, *próximo código do grupo Xis*.\n${groupsList()}`;
-      const nc = c.nextCode(g);
-      return `📦 *${nc.group}*: o último código é *${nc.last}*, então o próximo é *${nc.code}*.`;
-    }
-    const lista = t.match(/^(quais (sao )?(os )?produtos( (tem|ha|existem))?|o que tem|produtos)\s+(d[oa]s?|n[oa]s?|em|de)\s+(grupo\s+)?(.+?)\??$/);
-    if (lista) {
-      const g = c.findGroup(lista[8]);
-      if (g) {
-        const all = (c._data().groups.find((x) => x.name === g.name) || { items: [] }).items;
-        const lines = all.slice(0, 40).map((p) => `${p.code} — ${p.name}${fmtPrice(p.price)}`);
-        return `📦 *${g.name}* (${all.length} produtos)\n${lines.join("\n")}${all.length > 40 ? "\n..." : ""}`;
+    // Entendi mais ou menos (sobrou uma palavra que não conheço): a IA confere, se estiver ligada.
+    const guess = q && q.incerto ? q : null;
+    if (guess) q = null;
+    if (!q && useIA && deps.ia.catalogQuery && deps.ia.isReady() && !ACTION.test(t) && !OPINION.test(t) && !GREET.test(t) && QUESTION.test(t)) {
+      if (reply.beforeIA) await reply.beforeIA();
+      try {
+        q = await deps.ia.catalogQuery(text, c.groupNames(), c.TIPOS, c.contextText());
+        deps.log(`🧠 IA (catálogo): ${q.tipo}${q.grupo ? " grupo " + q.grupo : ""}${q.termo ? ' "' + q.termo + '"' : ""} (${(q.ms / 1000).toFixed(1)}s)`);
+        if (q.tipo === "nenhuma") q = guess;
+        // "e nos dogs?": mesma consulta de antes, com outro grupo.
+        if (q && ctx && /^e\s/.test(t) && q.tipo === "produtos_grupo" && ctx.tipo !== "buscar") q = { ...ctx, grupo: q.grupo || ctx.grupo };
+      } catch (e) {
+        deps.log(`🧠 IA (catálogo): erro: ${e.message}`);
+        q = null;
       }
     }
-    const q = t.match(/(quanto custa|qual (e )?o (preco|valor|codigo)|preco d[oa]s?|valor d[oa]s?|codigo d[oa]s?|tem (o |a )?.+ cadastrad|existe .+ cadastrad|ja (existe|tem))\s*(.*)$/);
-    if (q) {
-      const term = text.replace(/.*?(quanto custa|qual [ée] o (pre[çc]o|valor|c[óo]digo)|pre[çc]o d[oa]s?|valor d[oa]s?|c[óo]digo d[oa]s?|j[áa] (existe|tem)|existe|tem)\s*/i, "").replace(/\s*(cadastrad[oa]s?|no catálogo|no catalogo|\?)+\s*$/i, "").replace(/^(o|a|os|as|um|uma)\s+/i, "").trim();
-      const found = c.search(term);
-      if (!found.length) return `🔎 Não achei *${term}* no catálogo.`;
-      const lines = found.map((p) => `${p.code} — ${p.name}${fmtPrice(p.price)} _(${p.group})_${p.options ? `\n    opções: ${p.options.join(", ")}` : ""}`);
-      return `🔎 Achei no catálogo:\n${lines.join("\n")}`;
+    if (!q) q = guess;
+    const ans = q && c.answer(q);
+    if (!ans) return false;
+    catCtx = { chat, q, at: Date.now() };
+    await reply(ans);
+    return true;
+  }
+
+  // Conversa livre: a IA responde com os dados de verdade (fluxos e catálogo).
+  async function freeChat(text, reply) {
+    if (!deps.ia.chat || !deps.ia.isReady()) return false;
+    try {
+      const flows = deps.getFlows();
+      const facts = [
+        `Fluxos: ${flows.length ? flows.map((f, i) => `${i + 1}. ${f.name}`).join(", ") : "nenhum"}.`,
+        cat() ? cat().factsFor(text) : "Nenhum catálogo de produtos importado (importe na aba WhatsApp, quadro Catálogo de produtos).",
+      ].join("\n");
+      if (reply.beforeIA) await reply.beforeIA();
+      const t0 = Date.now();
+      const out = await deps.ia.chat(text, facts);
+      deps.log(`🧠 IA (conversa): respondeu em ${((Date.now() - t0) / 1000).toFixed(1)}s`);
+      if (!out) return false;
+      await reply(out);
+      return true;
+    } catch (e) {
+      deps.log(`🧠 IA (conversa): erro: ${e.message}`);
+      return false;
     }
-    return null;
   }
 
   async function runAndReport(f, reply, vars, onDone) {
@@ -672,6 +698,20 @@ function createWhatsApp(deps) {
       if (talk.step === "valor") {
         const f = deps.getFlows().find((x) => x.id === talk.flowId);
         const name = talk.faltando[0];
+        // Uma pergunta no meio ("qual o último código dos xis?"): responde e continua esperando o valor.
+        const qAsk = f ? askOf(f, name) : { texto: "" };
+        const isQ = /\?\s*$/.test(text) || (cat() && cat().parseQuestion(text) && !/^\d/.test(text.trim()));
+        if (isQ && qAsk.fonte !== "grupos") {
+          const held = talk;
+          talk = null;
+          const answered = (await catalogReply(text, reply, chat, true)) || (await freeChat(text, reply));
+          if (answered) {
+            talk = held;
+            talk.at = Date.now();
+            return reply(`↩ Continuando *${f.name}*: ${qAsk.texto || `qual é *${name}*?`}\n_(ou responda *cancelar*)_`);
+          }
+          talk = held;
+        }
         let v = text.trim();
         const q = f ? askOf(f, name) : { opcoes: [] };
         if (q.fonte === "grupos" && cat()) {
@@ -698,9 +738,11 @@ function createWhatsApp(deps) {
       talk = null; // mandou outra coisa: trata como um pedido novo
     }
 
-    // Perguntas sobre o catálogo ("próximo código do grupo xis", "quanto custa a coca lata").
-    const ans = catalogAnswer(text);
-    if (ans) return reply(ans);
+    // Perguntas sobre o catálogo ("produto mais caro", "códigos livres nos dogs", "quanto custa a coca").
+    if (await catalogReply(text, reply, chat, true)) return;
+
+    // Pedido de opinião/sugestão ("o que você recomenda?"): direto para a conversa livre.
+    if (OPINION.test(normTxt(text)) && !ACTION.test(normTxt(text)) && (await freeChat(text, reply))) return;
 
     const flows = deps.getFlows();
     let r;
@@ -745,9 +787,15 @@ function createWhatsApp(deps) {
       case "clicar":
         if (!r.botao) return reply(`Em qual botão? ${describeDialog(pending.dialog)}`);
         return clickCommand(r.botao, reply);
-      case "conversa": return reply(r.resposta);
-      default:
+      case "conversa":
+      default: {
+        // Cumprimento: a resposta curta da IA já basta (mais rápido).
+        if (r.acao === "conversa" && r.resposta && GREET.test(normTxt(text))) return reply(r.resposta);
+        // Em vez de "não entendi", a IA conversa com os dados de verdade (fluxos e catálogo).
+        if (await freeChat(text, reply)) return;
+        if (r.acao === "conversa" && r.resposta) return reply(r.resposta);
         return reply('🤔 Não entendi o que você quer. Mande */comandos* para ver seus fluxos, ou diga por exemplo "roda o fluxo 1".');
+      }
     }
   }
 

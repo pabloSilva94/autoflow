@@ -110,6 +110,32 @@ const VALUES_SYSTEM = `Você extrai dados de mensagens. Para cada campo pedido, 
 Se a mensagem não disser o valor de um campo, use "". Nunca invente valores. Responda SOMENTE com o JSON.
 Exemplo: campos cidade, data. Mensagem: "agenda a visita em Campinas" → {"cidade":"Campinas","data":""}`;
 
+// Perguntas sobre o catálogo de produtos: a IA só escolhe a consulta; a conta é feita pelo
+// programa com os dados do relatório (assim os números são sempre os de verdade).
+const CATALOG_SYSTEM = (groups, info) => `Você é o assistente de cardápio de um restaurante. Classifique a pergunta do usuário sobre o catálogo de produtos e responda SOMENTE com o JSON.
+${info}
+Grupos: ${groups.join(", ")}.
+
+Campo "tipo":
+- "grupos": quais grupos existem.
+- "produtos_grupo": listar os produtos de um grupo.
+- "mais_caro" / "mais_barato": produto(s) mais caro(s) ou mais barato(s) (de um grupo ou de tudo).
+- "codigos_livres": códigos que não estão sendo usados / vagos / disponíveis num grupo.
+- "proximo_codigo": próximo código ou último código de um grupo.
+- "contar": quantos produtos existem (num grupo ou no total).
+- "media": preço médio.
+- "faixa_preco": produtos dentro de uma faixa de preço (use preco_min/preco_max).
+- "buscar": preço, código ou grupo de um produto específico, ou se um produto existe. Em "termo", escreva o nome do produto como o usuário escreveu.
+- "resumo": visão geral do catálogo.
+- "nenhuma": a mensagem não é uma pergunta sobre os produtos (ex.: pedido para cadastrar, rodar um fluxo, cumprimento).
+Campo "grupo": o grupo citado (o nome exato da lista), ou "nenhum".
+Campo "quantidade": quantos produtos mostrar (1 se pediu "o mais caro", 5 se pediu "os mais caros" sem número).
+Exemplos:
+"qual a bebida mais cara?" → {"tipo":"mais_caro","grupo":"Refrigerantes","termo":"","quantidade":1,"preco_min":0,"preco_max":0}
+"tem pastel de carne?" → {"tipo":"buscar","grupo":"nenhum","termo":"pastel de carne","quantidade":1,"preco_min":0,"preco_max":0}
+"o que dá pra comprar com 10 reais" → {"tipo":"faixa_preco","grupo":"nenhum","termo":"","quantidade":5,"preco_min":0,"preco_max":10}
+"quero cadastrar um produto" → {"tipo":"nenhuma","grupo":"nenhum","termo":"","quantidade":1,"preco_min":0,"preco_max":0}`;
+
 const norm = (s) => String(s || "").toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "");
 // Confere se o pedido tem a ver com o fluxo (nome, número ou ações): senão, sempre pede confirmação.
 function looksRelated(text, flow, n) {
@@ -120,10 +146,15 @@ function looksRelated(text, flow, n) {
 }
 // Só pelo nome do fluxo, sem verbos genéricos ("enviar", "abrir"...).
 const GENERIC = new Set(["enviar", "envia", "mandar", "abrir", "rodar", "executar", "fazer", "emitir", "fluxo", "pasta", "arquivo", "mail", "email"]);
+// Compara palavra a palavra: "cadastra"/"cadastrando" ~ "cadastrar", mas "criança" não é "criar".
+function wordLike(tw, w) {
+  const stem = w.slice(0, Math.max(4, w.length - 2));
+  return tw.startsWith(stem) && (tw.length <= w.length + 1 || /ndo$/.test(tw));
+}
 function nameRelated(text, flow) {
-  const t = norm(text);
+  const tws = norm(text).split(/[^a-z0-9]+/).filter(Boolean);
   const words = (norm(flow.name).match(/[a-z0-9]{4,}/g) || []).filter((w) => !GENERIC.has(w));
-  return words.some((w) => t.includes(w.slice(0, Math.max(4, w.length - 2))));
+  return words.some((w) => tws.some((tw) => wordLike(tw, w)));
 }
 
 function createIA(deps) {
@@ -383,9 +414,67 @@ function createIA(deps) {
     if (config.enabled && installed(current())) ensureLoaded().catch(() => {});
   }
 
+  // Pergunta sobre o catálogo → { tipo, grupo, termo, n, min, max } (ou tipo "nenhuma").
+  function catalogQuery(text, groups, tipos, info) {
+    const job = queue.then(async () => {
+      const l = await ensureLoaded();
+      const schema = {
+        type: "object",
+        properties: {
+          tipo: { enum: [...tipos, "nenhuma"] },
+          grupo: { enum: [...groups, "nenhum"] },
+          termo: { type: "string", maxLength: 60 },
+          quantidade: { type: "integer" },
+          preco_min: { type: "number" },
+          preco_max: { type: "number" },
+        },
+      };
+      const t0 = Date.now();
+      const r = await ask(l, CATALOG_SYSTEM(groups, info || ""), String(text).slice(0, 300), await grammarFor(l, schema), 120);
+      const termo = String(r.termo || "").trim();
+      return {
+        tipo: r.tipo,
+        grupo: r.grupo && r.grupo !== "nenhum" ? r.grupo : "",
+        // Só aceita um termo que está na frase (evita produto inventado).
+        termo: termo && norm(text).includes(norm(termo)) ? termo : termo.split(/\s+/).filter((w) => norm(text).includes(norm(w))).join(" "),
+        n: Math.max(1, Math.min(30, parseInt(r.quantidade, 10) || 1)),
+        min: r.preco_min > 0 ? r.preco_min : null,
+        max: r.preco_max > 0 ? r.preco_max : null,
+        ms: Date.now() - t0,
+      };
+    });
+    queue = job.catch(() => {});
+    return job;
+  }
+
+  // Conversa livre (quando não é um pedido nem uma consulta): resposta curta, só com os dados dados.
+  function chat(text, facts) {
+    const job = queue.then(async () => {
+      const l = await ensureLoaded();
+      const { LlamaChatSession } = await getLib();
+      const system = `Você é o assistente do AutoFlow, que ajuda o dono de um restaurante pelo WhatsApp.
+Responda em português do Brasil, de forma natural e curta (no máximo 4 frases), como um colega de trabalho.
+As informações abaixo SÃO o cardápio/catálogo e os fluxos do usuário: você tem acesso a elas, use-as para responder.
+Use SOMENTE essas informações. Nunca invente produtos, preços, códigos ou fluxos; ao citar um produto, use o nome e o preço exatamente como estão abaixo. Se a informação não estiver abaixo, diga que não sabe.
+O que você consegue fazer: executar os fluxos da lista; responder sobre o catálogo (produto mais caro ou mais barato, preço e código de um produto, códigos livres de um grupo, produtos de um grupo, produtos numa faixa de preço, quantos produtos tem); mandar print da tela.
+Quando fizer sentido, termine sugerindo 1 ou 2 perguntas que você sabe responder.
+
+${facts}`;
+      const session = new LlamaChatSession({ contextSequence: l.sequence, systemPrompt: system, autoDisposeSequence: false });
+      try {
+        const out = await session.prompt(String(text).slice(0, 400), { temperature: 0.3, maxTokens: 220 });
+        return out.trim();
+      } finally {
+        session.dispose({ disposeSequence: false });
+      }
+    });
+    queue = job.catch(() => {});
+    return job;
+  }
+
   function isReady() { return config.enabled && installed(current()); }
 
-  return { getState, saveConfig, startDownload, cancelDownload, removeModel, interpret, autoStart, isReady, ensureLoaded };
+  return { getState, saveConfig, startDownload, cancelDownload, removeModel, interpret, catalogQuery, chat, autoStart, isReady, ensureLoaded };
 }
 
 module.exports = { createIA, flowInputs, describeFlow, MODELS };
