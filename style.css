@@ -843,3 +843,6 @@ button.mini:hover:not(:disabled) {
 .ask-row select[data-k="fonte"] { grid-column: 2; font-size: 12px; }
 .ask-cat-hint { display: block; margin-top: 10px; color: #9aa2b5; }
 .ask-row .ask-var { grid-row: span 3; }
+.ask-move { display: flex; gap: 4px; margin-top: 6px; }
+.ask-move button { padding: 0 7px; font-size: 10px; line-height: 18px; min-width: 0; background: #1d2230; border: 1px solid #333b50; color: #9aa6c4; border-radius: 4px; cursor: pointer; }
+.ask-move button:hover { color: #fff; border-color: #5a6a95; }

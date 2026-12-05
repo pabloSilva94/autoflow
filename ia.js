@@ -50,7 +50,14 @@ function flowInputs(flow) {
     }
     if (st.type === "set_var" && st.params && st.params.name) defined.add(st.params.name);
   }
-  return inputs;
+  return sortByOrder(inputs, flow.ordemPerguntas);
+}
+
+// Ordem das perguntas escolhida na tela "Perguntas" (f.ordemPerguntas); as que não estão lá vêm depois, na ordem do fluxo.
+function sortByOrder(inputs, order) {
+  if (!Array.isArray(order) || !order.length) return inputs;
+  const pos = (k) => (order.includes(k) ? order.indexOf(k) : order.length + inputs.indexOf(k));
+  return [...inputs].sort((a, b) => pos(a) - pos(b));
 }
 
 function describeFlow(flow, n) {

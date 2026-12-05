@@ -455,7 +455,14 @@ function flowInputs(f) {
     }
     if (st.type === 'set_var' && st.params && st.params.name) defined.add(st.params.name);
   }
-  return inputs;
+  return sortByOrder(inputs, f.ordemPerguntas);
+}
+
+// Ordem das perguntas escolhida na tela "Perguntas" (f.ordemPerguntas); as que não estão lá vêm depois, na ordem do fluxo.
+function sortByOrder(inputs, order) {
+  if (!Array.isArray(order) || !order.length) return inputs;
+  const pos = (k) => (order.includes(k) ? order.indexOf(k) : order.length + inputs.indexOf(k));
+  return [...inputs].sort((a, b) => pos(a) - pos(b));
 }
 
 function openAskDialog() {
@@ -467,12 +474,14 @@ function openAskDialog() {
     ? inputs.map((n) => {
         const q = qs[n] || {};
         // Sugestão com catálogo importado: {{grupo}} = grupos do catálogo, {{codigo}} = próximo código.
-        const fonte = q.fonte !== undefined ? q.fonte : !catalogInfo ? '' : /^grupo/i.test(n) ? 'grupos' : /^(cod|codigo|código)/i.test(n) ? 'proximo_codigo' : '';
+        const fonte = q.fonte !== undefined ? q.fonte : !catalogInfo ? '' : /^grupo/i.test(n) ? 'grupos' : /^(cod|codigo|código)/i.test(n) ? 'codigo_livre' : '';
         const opt = (v, l) => `<option value="${v}" ${fonte === v ? 'selected' : ''}>${l}</option>`;
         return `<div class="ask-row" data-var="${esc(n)}">
-          <div class="ask-var">{{${esc(n)}}}</div>
+          <div class="ask-var">{{${esc(n)}}}
+            <div class="ask-move"><button type="button" data-move="-1" title="Perguntar antes">▲</button><button type="button" data-move="1" title="Perguntar depois">▼</button></div>
+          </div>
           <select data-k="fonte" title="De onde vem o valor">
-            ${opt('', 'Perguntar no chat')}${opt('grupos', '📦 Escolher um grupo do catálogo')}${opt('proximo_codigo', '📦 Próximo código do grupo (automático)')}
+            ${opt('', 'Perguntar no chat')}${opt('grupos', '📦 Escolher um grupo do catálogo')}${opt('codigo_livre', '📦 Primeiro código livre do grupo (automático)')}${opt('proximo_codigo', '📦 Próximo código depois do último (automático)')}
           </select>
           <input data-k="texto" value="${esc(q.texto || '')}" placeholder="Pergunta. Ex.: Qual é o ${esc(n)}?">
           <input data-k="opcoes" value="${esc(q.opcoes || '')}" placeholder="Opções (opcional), separadas por vírgula. Ex.: Bebidas, Lanches">
@@ -482,10 +491,18 @@ function openAskDialog() {
   $('askResumo').checked = !!f.iaResumo;
   const sync = () => $('askList').querySelectorAll('.ask-row').forEach((row) => {
     const fo = row.querySelector('[data-k="fonte"]').value;
-    row.querySelector('[data-k="texto"]').hidden = fo === 'proximo_codigo';
+    row.querySelector('[data-k="texto"]').hidden = fo === 'proximo_codigo' || fo === 'codigo_livre';
     row.querySelector('[data-k="opcoes"]').hidden = !!fo;
   });
   $('askList').onchange = sync;
+  // ▲▼: muda a ordem em que o chat faz as perguntas.
+  $('askList').onclick = (e) => {
+    const b = e.target.closest('[data-move]');
+    if (!b) return;
+    const row = b.closest('.ask-row');
+    if (b.dataset.move === '-1' && row.previousElementSibling) row.parentNode.insertBefore(row, row.previousElementSibling);
+    if (b.dataset.move === '1' && row.nextElementSibling) row.parentNode.insertBefore(row.nextElementSibling, row);
+  };
   sync();
   $('askCatHint').hidden = !!catalogInfo;
   $('dlgAsk').showModal();
@@ -504,6 +521,7 @@ function saveAskDialog() {
   // Mantém perguntas de variáveis que sumiram do fluxo (caso a ação volte depois).
   const keep = Object.fromEntries(Object.entries(f.perguntas || {}).filter(([k]) => !flowInputs(f).includes(k)));
   f.perguntas = { ...keep, ...perguntas };
+  f.ordemPerguntas = [...$('askList').querySelectorAll('.ask-row')].map((row) => row.dataset.var);
   f.iaResumo = $('askResumo').checked;
   persist();
   $('dlgAsk').close();

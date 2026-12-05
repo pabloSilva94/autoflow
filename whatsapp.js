@@ -16,7 +16,9 @@ const { flowInputs } = require("./ia");
 // quando a IA conversa para pegar os valores antes de rodar.
 const normTxt = (s) => String(s || "").normalize("NFD").replace(/[̀-ͯ]/g, "").toLowerCase().replace(/\s+/g, " ").trim();
 const optList = (s) => String(s || "").split(/[\n,;]/).map((x) => x.trim()).filter(Boolean);
-// fonte: "" = perguntar; "grupos" = escolher um grupo do catálogo; "proximo_codigo" = automático.
+// fonte: "" = perguntar; "grupos" = escolher um grupo do catálogo; "proximo_codigo" = automático
+// (último + 1); "codigo_livre" = automático (primeiro código livre no meio do grupo).
+const AUTO_FONTES = new Set(["proximo_codigo", "codigo_livre"]);
 function askOf(f, name) {
   const q = (f.perguntas || {})[name] || {};
   return { texto: String(q.texto || "").trim(), opcoes: optList(q.opcoes), fonte: String(q.fonte || "") };
@@ -548,13 +550,14 @@ function createWhatsApp(deps) {
     if (!c) return;
     const gVar = flowInputs(f).find((k) => askOf(f, k).fonte === "grupos");
     for (const k of [...talk.faltando]) {
-      if (askOf(f, k).fonte !== "proximo_codigo") continue;
+      const fo = askOf(f, k).fonte;
+      if (!AUTO_FONTES.has(fo)) continue;
       const g = gVar && talk.valores[gVar];
       if (!g) continue;
-      const nc = c.nextCode(g);
+      const nc = fo === "codigo_livre" ? c.freeCode(g) : c.nextCode(g);
       if (!nc) continue;
       talk.valores[k] = String(nc.code);
-      talk.auto = { ...(talk.auto || {}), [k]: `próximo do grupo ${nc.group}${nc.last ? `, depois do ${nc.last}` : ""}` };
+      talk.auto = { ...(talk.auto || {}), [k]: nc.gap ? `primeiro código livre do grupo ${nc.group}` : `próximo do grupo ${nc.group}${nc.last ? `, depois do ${nc.last}` : ""}` };
       talk.faltando = talk.faltando.filter((x) => x !== k);
     }
   }
@@ -649,9 +652,18 @@ function createWhatsApp(deps) {
       talk.step = "valor";
       const name = talk.faltando[0];
       const q = askOf(f, name);
-      const head = talk.asked ? "" : `📝 *${f.name}*\n`;
+      // Código que acabou de ser gerado (ex.: logo depois do grupo): avisa antes da próxima pergunta.
+      const novos = Object.keys(talk.auto || {}).filter((k) => !(talk.autoAvisado || []).includes(k));
+      talk.autoAvisado = [...(talk.autoAvisado || []), ...novos];
+      const head = (talk.asked ? "" : `📝 *${f.name}*\n`) + novos.map((k) => `🔢 *${k}*: ${talk.valores[k]} _(${talk.auto[k]})_\n`).join("");
       talk.asked = (talk.asked || 0) + 1;
       let msg = head + (q.texto || `Preciso de *${name}*. Qual é?`);
+      // Código automático que não deu para calcular: diz o motivo em vez de só pedir o número.
+      if (AUTO_FONTES.has(q.fonte)) {
+        msg = head + `Qual é o *${name}*?\n_(era para vir automático do catálogo, mas ${!cat()
+          ? "nenhum catálogo de produtos foi importado neste computador: importe na aba WhatsApp, quadro Catálogo de produtos"
+          : "o fluxo não tem uma pergunta com a fonte \"Escolher um grupo do catálogo\""})_`;
+      }
       if (q.fonte === "grupos" && cat()) msg += `\n${groupsList()}\n_Responda o número ou o nome._`;
       else if (q.opcoes.length) msg += `\n${fmtOpts(q.opcoes)}\n_Responda o número ou o nome._`;
       return reply(msg + "\n_(ou responda *cancelar*)_");
@@ -765,15 +777,15 @@ function createWhatsApp(deps) {
         const valores = {};
         for (const [k, v] of Object.entries(r.valores || {})) {
           const q = askOf(f, k);
-          if (q.fonte === "proximo_codigo") continue; // o código vem do catálogo, nunca da frase
+          if (AUTO_FONTES.has(q.fonte)) continue; // o código vem do catálogo, nunca da frase
           const m = q.fonte === "grupos" && cat() ? pickGroup(v) : q.opcoes.length ? matchOpt(v, q.opcoes) : v;
           if (m) valores[k] = m;
         }
         // O código automático depende do grupo: fica para depois das outras perguntas.
-        const isAuto = (k) => !!cat() && askOf(f, k).fonte === "proximo_codigo";
+        const isAuto = (k) => !!cat() && AUTO_FONTES.has(askOf(f, k).fonte);
         const faltando = flowInputs(f).filter((k) => !(k in valores)).sort((a, b) => isAuto(a) - isAuto(b));
         // Código automático: sempre mostra o resumo antes de rodar, para conferir.
-        const hasAuto = !!cat() && faltando.some((k) => askOf(f, k).fonte === "proximo_codigo");
+        const hasAuto = !!cat() && faltando.some(isAuto);
         talk = { chat, flowId: f.id, valores, faltando, confirm: iaCfg.confirm || !!f.iaResumo || hasAuto, resumo: !!f.iaResumo || hasAuto, unsure: r.certeza !== "alta", step: null, at: Date.now() };
         return advanceTalk(reply);
       }

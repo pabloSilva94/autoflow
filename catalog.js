@@ -191,6 +191,19 @@ function createCatalog({ userData, log = () => {} }) {
     return { group: g.name, code: next, last: last || null };
   }
 
+  // Primeiro código livre do grupo: o menor buraco na faixa de códigos do grupo
+  // (que não exista em nenhum grupo). Sem buraco, usa o próximo depois do último.
+  function freeCode(groupText) {
+    const nc = nextCode(groupText);
+    if (!nc) return null;
+    const g = findGroup(groupText);
+    const codes = itemsOf(g).map((p) => p.code).filter((c) => c > 0 && c < 99999).sort((a, b) => a - b);
+    while (codes.length > 1 && codes[codes.length - 1] > codes[codes.length - 2] * 3 + 100) codes.pop();
+    const used = usedCodes();
+    if (codes.length) for (let c = codes[0] + 1; c < codes[codes.length - 1]; c++) if (!used.has(c)) return { group: nc.group, code: c, last: nc.last, gap: true };
+    return { ...nc, gap: false };
+  }
+
   // Busca por nome (todas as palavras) ou código.
   function search(text, limit = 12) {
     const d = fresh();
@@ -522,7 +535,7 @@ function createCatalog({ userData, log = () => {} }) {
 
   function remove() { data = null; try { fs.unlinkSync(FILE); } catch {} }
 
-  return { importFile, summary, findGroup, nextCode, search, exists, addLocal, remove, groupNames: () => (fresh() ? data.groups.map((g) => g.name) : []), parseQuestion, answer, contextText, factsFor, TIPOS, loaded: () => !!data, _data: () => data };
+  return { importFile, summary, findGroup, nextCode, freeCode, search, exists, addLocal, remove, groupNames: () => (fresh() ? data.groups.map((g) => g.name) : []), parseQuestion, answer, contextText, factsFor, TIPOS, loaded: () => !!data, _data: () => data };
 }
 
 const fmtPrice = (n) => (n == null ? "" : "R$ " + n.toFixed(2).replace(".", ","));
