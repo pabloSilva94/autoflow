@@ -17,6 +17,7 @@ const { pathToFileURL } = require("url");
 const { createWhatsApp } = require("./whatsapp");
 const { createIA } = require("./ia");
 const { createUia, stepFromInfo, describe: describeEl } = require("./uia");
+const { createCatalog } = require("./catalog");
 
 const DATA = () => path.join(app.getPath("userData"), "flows.json");
 const FOLDERS = () => path.join(app.getPath("userData"), "folders.json");
@@ -29,6 +30,7 @@ const controls = new Map(); // id do fluxo -> { paused, stopped, child, wake }
 let statusOverlay = null;
 let wa = null;
 let ia = null;
+let catalog = null; // catálogo de produtos (catalog.js)
 let uia = null; // leitor de tela (UI Automation), criado na primeira vez que precisar
 const getUia = () => uia || (uia = createUia({ log: (m) => log(m) }));
 
@@ -812,8 +814,10 @@ if (!app.requestSingleInstanceLock()) {
     createWindow();
     const sendUi = (ch, data) => { if (win && !win.isDestroyed()) win.webContents.send(ch, data); };
     ia = createIA({ userData: app.getPath("userData"), log, send: sendUi });
+    catalog = createCatalog({ userData: app.getPath("userData"), log });
     wa = createWhatsApp({
       ia,
+      catalog,
       userData: app.getPath("userData"),
       log,
       send: sendUi,
@@ -887,7 +891,7 @@ ipcMain.handle("chat:send", async (_, raw) => {
       if (!model || !model.installed) {
         await reply("🧠 A IA ainda não está baixada. Na aba *WhatsApp*, no quadro *Assistente com IA*, clique em *Baixar*.\n\nEnquanto isso, os comandos com / já funcionam aqui: */comandos*, */status*, */print*...");
       } else {
-        if (st.status !== "pronta") await reply("⏳ Carregando a IA (só na primeira mensagem, alguns segundos)...");
+        reply.beforeIA = async () => { if (ia.getState().status !== "pronta") await reply("⏳ Carregando a IA (só na primeira mensagem, alguns segundos)..."); };
         await wa.handleNatural(text, reply, "local");
       }
     }
@@ -896,6 +900,21 @@ ipcMain.handle("chat:send", async (_, raw) => {
   }
   return true;
 });
+// ---- Catálogo de produtos ----
+ipcMain.handle("catalog:get", () => (catalog ? catalog.summary() : null));
+ipcMain.handle("catalog:import", async () => {
+  const r = await dialog.showOpenDialog(win, { title: "Relatório de produtos (exportado do sistema)", properties: ["openFile"], filters: [{ name: "Relatório HTML", extensions: ["html", "htm"] }] });
+  if (r.canceled || !r.filePaths.length) return { canceled: true };
+  try { return { ok: true, summary: catalog.importFile(r.filePaths[0]) }; }
+  catch (e) { return { ok: false, error: e.message }; }
+});
+ipcMain.handle("catalog:reload", () => {
+  const s = catalog.summary();
+  if (!s) return { ok: false, error: "nenhum catálogo importado" };
+  try { return { ok: true, summary: catalog.importFile(s.source) }; }
+  catch (e) { return { ok: false, error: e.message }; }
+});
+ipcMain.handle("catalog:remove", () => { catalog.remove(); return null; });
 // Abre um PDF que o assistente "mandou" no chat (só os arquivos da pasta do chat).
 ipcMain.handle("chat:open", (_, file) => {
   const f = path.resolve(String(file || ""));

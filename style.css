@@ -832,3 +832,14 @@ button.mini:hover:not(:disabled) {
 .chip-mini:hover { border-color: #4c6fff; color: #fff; }
 .chat-input { display: flex; gap: 8px; align-items: stretch; }
 .chat-input textarea { flex: 1; resize: none; }
+
+/* Catálogo de produtos */
+.cat-info { font-size: 12px; color: #c7cbd6; line-height: 1.5; margin-bottom: 8px; word-break: break-all; }
+.cat-groups { max-height: 240px; overflow-y: auto; margin-bottom: 10px; border-radius: 8px; }
+.cat-groups table { width: 100%; border-collapse: collapse; font-size: 12px; }
+.cat-groups th { position: sticky; top: 0; background: #1d2130; text-align: left; padding: 6px 8px; color: #9aa2b5; font-weight: 600; }
+.cat-groups td { padding: 5px 8px; border-top: 1px solid #262c3b; }
+.cat-groups td:nth-child(2), .cat-groups td:nth-child(3), .cat-groups th:nth-child(2), .cat-groups th:nth-child(3) { text-align: right; }
+.ask-row select[data-k="fonte"] { grid-column: 2; font-size: 12px; }
+.ask-cat-hint { display: block; margin-top: 10px; color: #9aa2b5; }
+.ask-row .ask-var { grid-row: span 3; }

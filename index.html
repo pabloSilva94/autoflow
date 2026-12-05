@@ -162,6 +162,23 @@
       </div>
 
       <div class="card">
+        <div class="row between">
+          <h3>📦 Catálogo de produtos</h3>
+          <span id="catStatus" class="wa-status"></span>
+        </div>
+        <p class="ia-intro">Importe o relatório de produtos exportado do sistema (HTML com grupo, código, nome e preço).
+          O assistente passa a saber os grupos, o <b>próximo código</b> de cada grupo e o preço dos produtos, e avisa se um produto já existe.
+          Pergunte no chat: <i>"próximo código do grupo xis"</i>, <i>"quanto custa a coca lata"</i>.</p>
+        <div id="catInfo" class="cat-info"></div>
+        <div id="catGroups" class="cat-groups"></div>
+        <div class="row gap-sm">
+          <button id="catImport">Importar relatório...</button>
+          <button id="catReload" hidden>Reler o arquivo</button>
+          <button id="catRemove" class="danger" hidden>Remover</button>
+        </div>
+      </div>
+
+      <div class="card">
         <h3>Comandos</h3>
         <pre class="wa-help">/comandos          lista os seus fluxos, numerados
 /run-comando:1     executa o fluxo 1 e avisa quando terminar
@@ -172,7 +189,10 @@
 /clicar 1          clica no botão 1 da mensagem (ou /clicar Sim)
 /ignorar           continua o fluxo pausado sem clicar
 /pdf nota joão     procura um PDF nas pastas liberadas e manda
-/enviar 2          manda o PDF 2 da lista que o robô mostrou</pre>
+/enviar 2          manda o PDF 2 da lista que o robô mostrou
+/grupos            grupos do catálogo de produtos
+/produto coca      procura o produto (código e preço)
+/codigo xis        próximo código livre do grupo</pre>
       </div>
     </div>
 
@@ -243,6 +263,7 @@
     <p class="ia-intro">Quando você pedir este fluxo pelo WhatsApp (ex.: <i>"quero cadastrar um produto"</i>), a IA pergunta, nesta ordem, cada valor que você não disse.
       Os valores entram nas ações onde está escrito <b>{{nome}}</b>.</p>
     <div id="askList"></div>
+    <small id="askCatHint" class="ask-cat-hint">Dica: importe o <b>Catálogo de produtos</b> (aba WhatsApp) para o grupo vir da lista do sistema e o código ser preenchido sozinho com o próximo número do grupo.</small>
     <label class="switch"><input type="checkbox" id="askResumo"> No fim, mostrar um resumo dos dados e pedir confirmação antes de rodar</label>
     <div class="row end">
       <button id="askCancel">Cancelar</button>

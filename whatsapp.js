@@ -16,10 +16,13 @@ const { flowInputs } = require("./ia");
 // quando a IA conversa para pegar os valores antes de rodar.
 const normTxt = (s) => String(s || "").normalize("NFD").replace(/[̀-ͯ]/g, "").toLowerCase().replace(/\s+/g, " ").trim();
 const optList = (s) => String(s || "").split(/[\n,;]/).map((x) => x.trim()).filter(Boolean);
+// fonte: "" = perguntar; "grupos" = escolher um grupo do catálogo; "proximo_codigo" = automático.
 function askOf(f, name) {
   const q = (f.perguntas || {})[name] || {};
-  return { texto: String(q.texto || "").trim(), opcoes: optList(q.opcoes) };
+  return { texto: String(q.texto || "").trim(), opcoes: optList(q.opcoes), fonte: String(q.fonte || "") };
 }
+// Variável com o nome do produto (para avisar se já existe no catálogo).
+const NAME_VAR = /^(nome|produto|descricao|titulo|nome_produto|produto_nome)$/i;
 // Acha a opção pelo número ("2") ou pelo nome ("cozinha", "impressora da cozinha").
 function matchOpt(text, opcoes) {
   const t = normTxt(text).replace(/^(a|o|na|no|da|do)\s+/, "");
@@ -359,6 +362,9 @@ function createWhatsApp(deps) {
     "/ignorar — continua o fluxo sem clicar",
     "/pdf nota joão — procura e manda um PDF",
     "/enviar 2 — manda o PDF 2 da última lista",
+    "/grupos — grupos do catálogo de produtos",
+    "/produto coca — procura o produto (código e preço)",
+    "/codigo xis — próximo código livre do grupo",
   ].join("\n");
   const helpText = () => HELP + (deps.ia && deps.ia.isReady() ? "\n\n🧠 Você também pode pedir com suas palavras, ex.: \"roda a nota do cliente João\"." : "");
 
@@ -376,6 +382,14 @@ function createWhatsApp(deps) {
     if (/^\/clicar\s*$/i.test(text)) return reply("Diga qual botão: /clicar 1");
     const pdf = text.match(/^\/(?:pdf|arquivo)\b\s*[: ]?\s*(.*)$/i);
     if (pdf) return pdfCommand(pdf[1], reply, chatOf(reply));
+    const catCmd = text.match(/^\/(grupos|produto|codigo|código)\b\s*[: ]?\s*(.*)$/i);
+    if (catCmd) {
+      if (!cat()) return reply("📦 Nenhum catálogo de produtos importado. Importe o relatório na aba *WhatsApp*, quadro *Catálogo de produtos*.");
+      const [, c, arg] = catCmd;
+      if (/^grupos$/i.test(c)) return reply(`📦 *Grupos do catálogo*\n${groupsList()}`);
+      if (/^produto$/i.test(c)) return reply(arg ? catalogAnswer("quanto custa " + arg) : "Diga o produto: /produto coca lata");
+      return reply(arg ? catalogAnswer("próximo código do grupo " + arg) : `De qual grupo? Ex.: /codigo xis\n${groupsList()}`);
+    }
     const m = text.toLowerCase().match(/^\/([a-zçã-]+)\s*[: ]?\s*(\d+)?\s*$/);
     if (!m) return reply(`Não entendi "${text}".\n\n${helpText()}`);
     const [, cmd, arg] = m;
@@ -516,7 +530,68 @@ function createWhatsApp(deps) {
   const NO = /^(n[aã]o|n|cancela|cancelar|cancele|deixa|esquece|para|nope|👎)[\s!.]*$/i;
   const fmtVals = (v) => Object.entries(v).map(([k, x]) => `*${k}* = ${x}`).join(", ");
 
-  async function runAndReport(f, reply, vars) {
+  // ---- Catálogo de produtos (catalog.js) ----
+  const cat = () => (deps.catalog && deps.catalog.loaded() ? deps.catalog : null);
+  const fmtPrice = (n) => (n == null ? "" : " — R$ " + Number(n).toFixed(2).replace(".", ","));
+  const groupsList = () => fmtOpts(cat().groupNames());
+  // Grupo pelo número da lista ou pelo nome ("xis", "refri").
+  function pickGroup(text) {
+    const c = cat();
+    const t = String(text || "").trim();
+    if (/^\d{1,2}$/.test(t)) return c.groupNames()[parseInt(t, 10) - 1] || null;
+    const g = c.findGroup(t);
+    return g ? g.name : null;
+  }
+  // Preenche as variáveis automáticas (próximo código) assim que o grupo for conhecido.
+  function fillAuto(f) {
+    const c = cat();
+    if (!c) return;
+    const gVar = flowInputs(f).find((k) => askOf(f, k).fonte === "grupos");
+    for (const k of [...talk.faltando]) {
+      if (askOf(f, k).fonte !== "proximo_codigo") continue;
+      const g = gVar && talk.valores[gVar];
+      if (!g) continue;
+      const nc = c.nextCode(g);
+      if (!nc) continue;
+      talk.valores[k] = String(nc.code);
+      talk.auto = { ...(talk.auto || {}), [k]: `próximo do grupo ${nc.group}${nc.last ? `, depois do ${nc.last}` : ""}` };
+      talk.faltando = talk.faltando.filter((x) => x !== k);
+    }
+  }
+  function catalogAnswer(text) {
+    const c = cat();
+    if (!c) return null;
+    const t = normTxt(text);
+    if (/^(quais (sao )?(os )?grupos|lista (de|dos) grupos|grupos)\??$/.test(t)) return `📦 *Grupos do catálogo*\n${groupsList()}`;
+    const next = /(proxim[oa]|ultim[oa]) codigo/.test(t);
+    if (next) {
+      const rest = t.replace(/.*codigo\s*/, "").replace(/^(livre\s+)?(d[oa]s?|de|n[oa]s?|para|pro|pra)?\s*(grupo\s+)?(d[oa]s?\s+)?/, "").replace(/\?$/, "").trim();
+      const g = rest ? pickGroup(rest) : null;
+      if (!g) return `De qual grupo? Responda, por exemplo, *próximo código do grupo Xis*.\n${groupsList()}`;
+      const nc = c.nextCode(g);
+      return `📦 *${nc.group}*: o último código é *${nc.last}*, então o próximo é *${nc.code}*.`;
+    }
+    const lista = t.match(/^(quais (sao )?(os )?produtos( (tem|ha|existem))?|o que tem|produtos)\s+(d[oa]s?|n[oa]s?|em|de)\s+(grupo\s+)?(.+?)\??$/);
+    if (lista) {
+      const g = c.findGroup(lista[8]);
+      if (g) {
+        const all = (c._data().groups.find((x) => x.name === g.name) || { items: [] }).items;
+        const lines = all.slice(0, 40).map((p) => `${p.code} — ${p.name}${fmtPrice(p.price)}`);
+        return `📦 *${g.name}* (${all.length} produtos)\n${lines.join("\n")}${all.length > 40 ? "\n..." : ""}`;
+      }
+    }
+    const q = t.match(/(quanto custa|qual (e )?o (preco|valor|codigo)|preco d[oa]s?|valor d[oa]s?|codigo d[oa]s?|tem (o |a )?.+ cadastrad|existe .+ cadastrad|ja (existe|tem))\s*(.*)$/);
+    if (q) {
+      const term = text.replace(/.*?(quanto custa|qual [ée] o (pre[çc]o|valor|c[óo]digo)|pre[çc]o d[oa]s?|valor d[oa]s?|c[óo]digo d[oa]s?|j[áa] (existe|tem)|existe|tem)\s*/i, "").replace(/\s*(cadastrad[oa]s?|no catálogo|no catalogo|\?)+\s*$/i, "").replace(/^(o|a|os|as|um|uma)\s+/i, "").trim();
+      const found = c.search(term);
+      if (!found.length) return `🔎 Não achei *${term}* no catálogo.`;
+      const lines = found.map((p) => `${p.code} — ${p.name}${fmtPrice(p.price)} _(${p.group})_${p.options ? `\n    opções: ${p.options.join(", ")}` : ""}`);
+      return `🔎 Achei no catálogo:\n${lines.join("\n")}`;
+    }
+    return null;
+  }
+
+  async function runAndReport(f, reply, vars, onDone) {
     if (deps.getRunning().some((r) => r.id === f.id)) return reply(`⚠ *${f.name}* já está em execução.`);
     const hasVars = vars && Object.keys(vars).length;
     await reply(`▶ Executando *${f.name}*${hasVars ? ` com ${fmtVals(vars)}` : ""}...`);
@@ -525,7 +600,7 @@ function createWhatsApp(deps) {
     const r = await deps.runFlow(f, { ...(vars || {}), _waChat: reply.chat && reply.chat !== "local" ? reply.chat : "" });
     const secs = ((Date.now() - t0) / 1000).toFixed(1);
     const out = r.last ? `\n\nSaída: ${String(r.last).replace(/\s+/g, " ").slice(0, 300)}` : "";
-    if (r.status === "done") return reply(`✅ *${f.name}* concluído em ${secs}s.${out}`);
+    if (r.status === "done") { if (onDone) try { onDone(); } catch {} return reply(`✅ *${f.name}* concluído em ${secs}s.${out}`); }
     if (r.status === "stopped") return reply(`⏹ *${f.name}* foi finalizado no passo ${r.step}.`);
     if (r.status === "condition") return reply(`ℹ *${f.name}* encerrado no passo ${r.step}: condição não atendida.`);
     if (r.status === "busy") return reply(`⚠ *${f.name}* já está em execução.`);
@@ -543,6 +618,7 @@ function createWhatsApp(deps) {
       const vals = Object.keys(talk.valores).length ? ` com ${fmtVals(talk.valores)}` : "";
       return reply(`🤔 Não tenho certeza se entendi. Você quer rodar *${f.name}*${vals}? Responda *sim* ou *não*.`);
     }
+    fillAuto(f);
     if (talk.faltando.length) {
       talk.step = "valor";
       const name = talk.faltando[0];
@@ -550,7 +626,8 @@ function createWhatsApp(deps) {
       const head = talk.asked ? "" : `📝 *${f.name}*\n`;
       talk.asked = (talk.asked || 0) + 1;
       let msg = head + (q.texto || `Preciso de *${name}*. Qual é?`);
-      if (q.opcoes.length) msg += `\n${fmtOpts(q.opcoes)}\n_Responda o número ou o nome._`;
+      if (q.fonte === "grupos" && cat()) msg += `\n${groupsList()}\n_Responda o número ou o nome._`;
+      else if (q.opcoes.length) msg += `\n${fmtOpts(q.opcoes)}\n_Responda o número ou o nome._`;
       return reply(msg + "\n_(ou responda *cancelar*)_");
     }
     if (talk.confirm) {
@@ -558,15 +635,31 @@ function createWhatsApp(deps) {
       const order = flowInputs(f);
       const keys = Object.keys(talk.valores).sort((a, b) => order.indexOf(a) - order.indexOf(b));
       if (talk.resumo && keys.length) {
-        const lines = keys.map((k) => `• *${k}*: ${talk.valores[k]}`).join("\n");
-        return reply(`Confere os dados de *${f.name}*:\n${lines}\n\nEstá certo? Responda *sim* para rodar ou *não* para cancelar.`);
+        const lines = keys.map((k) => `• *${k}*: ${talk.valores[k]}${talk.auto && talk.auto[k] ? ` _(${talk.auto[k]})_` : ""}`).join("\n");
+        // Já existe um produto com esse nome no catálogo?
+        let warn = "";
+        const nk = keys.find((k) => NAME_VAR.test(k));
+        const dup = nk && cat() ? cat().exists(talk.valores[nk]) : null;
+        if (dup) warn = `\n\n⚠ Já existe *${dup.name}* no catálogo (código ${dup.code}, grupo ${dup.group}).`;
+        return reply(`Confere os dados de *${f.name}*:\n${lines}${warn}\n\nEstá certo? Responda *sim* para rodar ou *não* para cancelar.`);
       }
       const vals = keys.length ? ` com ${fmtVals(talk.valores)}` : "";
       return reply(`Vou rodar *${f.name}*${vals}. Confirma? Responda *sim* ou *não*.`);
     }
     const vars = talk.valores;
+    const auto = talk.auto;
     talk = null;
-    return runAndReport(f, reply, vars);
+    // Produto criado com código automático: entra no catálogo, para o próximo não repetir o código.
+    const onDone = auto && cat() ? () => {
+      const ks = flowInputs(f);
+      const codeK = Object.keys(auto)[0];
+      const gK = ks.find((k) => askOf(f, k).fonte === "grupos");
+      const nK = ks.find((k) => NAME_VAR.test(k));
+      const pK = ks.find((k) => /^(preco|valor|price)$/i.test(k));
+      const price = pK ? parseFloat(String(vars[pK]).replace(/[^\d,.-]/g, "").replace(/\./g, "").replace(",", ".")) : null;
+      cat().addLocal({ group: vars[gK], code: vars[codeK], name: nK ? vars[nK] : "", price: isNaN(price) ? null : price });
+    } : null;
+    return runAndReport(f, reply, vars, onDone);
   }
 
   async function handleNatural(text, reply, chat) {
@@ -581,7 +674,11 @@ function createWhatsApp(deps) {
         const name = talk.faltando[0];
         let v = text.trim();
         const q = f ? askOf(f, name) : { opcoes: [] };
-        if (q.opcoes.length) {
+        if (q.fonte === "grupos" && cat()) {
+          const g = pickGroup(v);
+          if (!g) { talk.at = Date.now(); return reply(`Não achei o grupo "${v}" no catálogo. Escolha um:\n${groupsList()}\n_(ou responda *cancelar*)_`); }
+          v = g;
+        } else if (q.opcoes.length) {
           const m = matchOpt(v, q.opcoes);
           if (!m) { talk.at = Date.now(); return reply(`Não achei "${v}" nas opções. Escolha uma:\n${fmtOpts(q.opcoes)}\n_(ou responda *cancelar*)_`); }
           v = m;
@@ -601,8 +698,13 @@ function createWhatsApp(deps) {
       talk = null; // mandou outra coisa: trata como um pedido novo
     }
 
+    // Perguntas sobre o catálogo ("próximo código do grupo xis", "quanto custa a coca lata").
+    const ans = catalogAnswer(text);
+    if (ans) return reply(ans);
+
     const flows = deps.getFlows();
     let r;
+    if (reply.beforeIA) await reply.beforeIA(); // ex.: chat local avisa que a IA está carregando
     try {
       r = await deps.ia.interpret(text, flows, pending ? pending.dialog : null);
     } catch (e) {
@@ -621,11 +723,16 @@ function createWhatsApp(deps) {
         const valores = {};
         for (const [k, v] of Object.entries(r.valores || {})) {
           const q = askOf(f, k);
-          const m = q.opcoes.length ? matchOpt(v, q.opcoes) : v;
+          if (q.fonte === "proximo_codigo") continue; // o código vem do catálogo, nunca da frase
+          const m = q.fonte === "grupos" && cat() ? pickGroup(v) : q.opcoes.length ? matchOpt(v, q.opcoes) : v;
           if (m) valores[k] = m;
         }
-        const faltando = flowInputs(f).filter((k) => !(k in valores));
-        talk = { chat, flowId: f.id, valores, faltando, confirm: iaCfg.confirm || !!f.iaResumo, resumo: !!f.iaResumo, unsure: r.certeza !== "alta", step: null, at: Date.now() };
+        // O código automático depende do grupo: fica para depois das outras perguntas.
+        const isAuto = (k) => !!cat() && askOf(f, k).fonte === "proximo_codigo";
+        const faltando = flowInputs(f).filter((k) => !(k in valores)).sort((a, b) => isAuto(a) - isAuto(b));
+        // Código automático: sempre mostra o resumo antes de rodar, para conferir.
+        const hasAuto = !!cat() && faltando.some((k) => askOf(f, k).fonte === "proximo_codigo");
+        talk = { chat, flowId: f.id, valores, faltando, confirm: iaCfg.confirm || !!f.iaResumo || hasAuto, resumo: !!f.iaResumo || hasAuto, unsure: r.certeza !== "alta", step: null, at: Date.now() };
         return advanceTalk(reply);
       }
       case "listar": return handleCommand("/comandos", reply);

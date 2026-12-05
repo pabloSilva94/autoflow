@@ -466,14 +466,28 @@ function openAskDialog() {
   $('askList').innerHTML = inputs.length
     ? inputs.map((n) => {
         const q = qs[n] || {};
+        // Sugestão com catálogo importado: {{grupo}} = grupos do catálogo, {{codigo}} = próximo código.
+        const fonte = q.fonte !== undefined ? q.fonte : !catalogInfo ? '' : /^grupo/i.test(n) ? 'grupos' : /^(cod|codigo|código)/i.test(n) ? 'proximo_codigo' : '';
+        const opt = (v, l) => `<option value="${v}" ${fonte === v ? 'selected' : ''}>${l}</option>`;
         return `<div class="ask-row" data-var="${esc(n)}">
           <div class="ask-var">{{${esc(n)}}}</div>
+          <select data-k="fonte" title="De onde vem o valor">
+            ${opt('', 'Perguntar no chat')}${opt('grupos', '📦 Escolher um grupo do catálogo')}${opt('proximo_codigo', '📦 Próximo código do grupo (automático)')}
+          </select>
           <input data-k="texto" value="${esc(q.texto || '')}" placeholder="Pergunta. Ex.: Qual é o ${esc(n)}?">
           <input data-k="opcoes" value="${esc(q.opcoes || '')}" placeholder="Opções (opcional), separadas por vírgula. Ex.: Bebidas, Lanches">
         </div>`;
       }).join('')
     : '<div class="ask-empty">Este fluxo ainda não usa nenhuma variável. Coloque <b>{{nome}}</b> nas ações (ex.: Digitar texto <b>{{produto}}</b>) e ela aparece aqui para você escrever a pergunta.</div>';
   $('askResumo').checked = !!f.iaResumo;
+  const sync = () => $('askList').querySelectorAll('.ask-row').forEach((row) => {
+    const fo = row.querySelector('[data-k="fonte"]').value;
+    row.querySelector('[data-k="texto"]').hidden = fo === 'proximo_codigo';
+    row.querySelector('[data-k="opcoes"]').hidden = !!fo;
+  });
+  $('askList').onchange = sync;
+  sync();
+  $('askCatHint').hidden = !!catalogInfo;
   $('dlgAsk').showModal();
 }
 
@@ -484,7 +498,8 @@ function saveAskDialog() {
   $('askList').querySelectorAll('.ask-row').forEach((row) => {
     const texto = row.querySelector('[data-k="texto"]').value.trim();
     const opcoes = row.querySelector('[data-k="opcoes"]').value.trim();
-    if (texto || opcoes) perguntas[row.dataset.var] = { texto, opcoes };
+    const fonte = row.querySelector('[data-k="fonte"]').value;
+    if (texto || opcoes || fonte) perguntas[row.dataset.var] = { texto, opcoes, fonte };
   });
   // Mantém perguntas de variáveis que sumiram do fluxo (caso a ação volte depois).
   const keep = Object.fromEntries(Object.entries(f.perguntas || {}).filter(([k]) => !flowInputs(f).includes(k)));
@@ -1078,6 +1093,30 @@ function renderWa(s) {
     ? folders.map((f, i) => `<div class="wa-folder"><span title="${esc(f)}">📁 ${esc(f)}</span><button class="mini" data-rm-folder="${i}">Remover</button></div>`).join('')
     : '<small>Nenhuma pasta liberada ainda.</small>';
 }
+// ---- Catálogo de produtos (relatório exportado do sistema) ----
+let catalogInfo = null;
+function renderCatalog(s) {
+  catalogInfo = s;
+  $('catStatus').textContent = s ? `${s.products} produtos` : 'Nenhum';
+  $('catStatus').dataset.status = s ? 'connected' : 'off';
+  $('catReload').hidden = $('catRemove').hidden = !s;
+  $('catInfo').innerHTML = !s ? '' :
+    `Arquivo: <b>${esc(s.source)}</b><br>Importado em ${new Date(s.importedAt).toLocaleString('pt-BR')}` +
+    (s.extras ? ` · ${s.extras} produto(s) criado(s) pelo robô desde então` : '') +
+    '<br><small>Se você exportar o relatório de novo no mesmo lugar, o AutoFlow relê sozinho.</small>';
+  $('catGroups').innerHTML = !s ? '' :
+    '<table><thead><tr><th>Grupo</th><th>Produtos</th><th>Próximo código</th></tr></thead><tbody>' +
+    s.groups.map((g) => `<tr><td>${esc(g.name)}</td><td>${g.count}</td><td><b>${g.next ?? ''}</b></td></tr>`).join('') + '</tbody></table>';
+}
+const catDo = async (fn) => {
+  const r = await fn();
+  if (r && r.error) alert('Catálogo: ' + r.error);
+  if (r && r.ok) renderCatalog(r.summary);
+};
+$('catImport').onclick = () => catDo(window.api.catalogImport);
+$('catReload').onclick = () => catDo(window.api.catalogReload);
+$('catRemove').onclick = async () => { if (confirm('Remover o catálogo do AutoFlow? (o arquivo original não é apagado)')) renderCatalog(await window.api.catalogRemove()); };
+
 $('waAddFolder').onclick = async () => {
   const picked = await window.api.waPickFolder();
   if (!picked || !picked.length) return;
@@ -1227,6 +1266,7 @@ $('autostart').onchange = () => window.api.setAutostart($('autostart').checked);
   for (const s of (await window.api.getRunStates()) || []) runStates.set(s.id, s);
   renderWa(await window.api.waGet());
   renderIa(await window.api.iaGet());
+  renderCatalog(await window.api.catalogGet());
   if (flows.length) { cur = 0; ensureStepCoords(flows[cur]); if (folderById(flows[cur].folderId)) selFolder = flows[cur].folderId; }
   renderAll();
 })();
